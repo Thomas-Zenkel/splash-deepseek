@@ -298,9 +298,11 @@ constexpr ops::MoeShape kRouterShape{.hiddenSize = 512,
                                      .expertsPerToken = 6,
                                      .expertIntermediateSize = 2304,
                                      .router = ops::MoeRouter::SqrtSoftplusNormalized,
-                                     .routeScale = 1.5f,
+                                     .swigluLimit = 10.0f,
                                      .sharedSlices = 1,
-                                     .sharedGate = false};
+                                     .sharedGate = false,
+                                     .selectionBias = true,
+                                     .routedScale = 1.5f};
 
 double softplus(double x) { return std::max(x, 0.0) + std::log1p(std::exp(-std::fabs(x))); }
 
@@ -320,8 +322,8 @@ void routerTest(MetalBackend &backend, uint32_t rows) {
   MetalBuffer selected = scratch(backend, uint64_t{rows} * routes * sizeof(uint32_t));
   MetalBuffer weights = scratch(backend, uint64_t{rows} * routes * sizeof(float));
   CommandGraph graph;
-  ops::MoE::addRoutes(graph, inputBuffer, ops::QuantizedSegment::floats(experts, hidden, routerBuffer), {}, scores,
-                      selected, weights, rows, shape, ops::FloatTile::Simdgroup, biasBuffer);
+  ops::MoE::addRoutes(graph, inputBuffer, ops::QuantizedSegment::floats(experts, hidden, routerBuffer), {}, biasBuffer,
+                      scores, selected, weights, rows, shape, ops::FloatTile::Simdgroup);
   run(backend, graph);
   const std::vector<uint32_t> gotSelected = download<uint32_t>(selected, size_t(rows) * routes);
   const std::vector<float> gotWeights = download<float>(weights, size_t(rows) * routes);
@@ -350,7 +352,7 @@ void routerTest(MetalBackend &backend, uint32_t rows) {
     const float *gotWeight = gotWeights.data() + size_t(r) * routes;
     for (uint32_t k = 0; k < topK; ++k) {
       mismatches += got[k] != order[k];
-      const double want = weight[order[k]] / (sum + 1e-20) * shape.routeScale;
+      const double want = weight[order[k]] / (sum + 1e-20) * shape.routedScale;
       weightError = std::max(weightError, std::fabs(gotWeight[k] - want) / want);
     }
     mismatches += got[topK] != experts || gotWeight[topK] != 1.0f;

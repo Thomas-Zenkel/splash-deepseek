@@ -86,7 +86,7 @@ extension ChatScreenTests {
     @Test func sendMovesWithTheComposer() async throws {
         let fake = try FakeRuntime("splash-chat-send", launcher: "chat_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
-        let state = fake.state(keychain: Keychain(service: "Splash Tests"))
+        let state = fake.state()
         defer { state.quit() }
         await state.launch()
         state.server.start("example/Model", settings: ServeSettings(values: ["--port": String(fake.port)]))
@@ -412,7 +412,11 @@ extension ChatScreenTests {
         }
         pump(0.3)
         #expect(try await still() == middle.minY && mark().pixels > 20, "the line again, the composer in the middle")
-        #expect(frames.contains { $0.short > 50 && $0.mark.pixels > 20 }, "the composer travels with the line: \(frames)")
+        if Motion.reduced {
+            #expect(frames.allSatisfy { $0.short == 0 && $0.mark.pixels > 20 }, "the composer and line return at once: \(frames)")
+        } else {
+            #expect(frames.contains { $0.short > 50 && $0.mark.pixels > 20 }, "the composer travels with the line: \(frames)")
+        }
         #expect(frames.allSatisfy { $0.mark.pixels == 0 || abs($0.mark.over - resting.over) <= 1 },
                 "the mark's pixels, how far over the text, \(resting.over) once still, and how far the composer is short of the middle, per frame: \(frames)")
     }
@@ -461,8 +465,14 @@ extension ChatScreenTests {
         let still = try #require(Self.card(in: opening.still.card), "the card once still")
         #expect(before.height > still.height + 100, "the card before, \(before), and once still, \(still)")
         let frames = opening.drawn.map { (ms: $0.ms, card: Self.card(in: $0.card)) }
+        // A frame with no card found is kept, to tell a card not drawn from one drawn otherwise.
+        let kept = zip(opening.drawn, frames).filter { $1.card == nil }.map { drawn, _ in
+            let file = FileManager.default.temporaryDirectory.appending(path: "composer-card-\(drawn.ms)ms-\(UUID().uuidString).png")
+            try? drawn.card.representation(using: .png, properties: [:])?.write(to: file)
+            return file.path(percentEncoded: false)
+        }
         #expect(frames.allSatisfy { $0.card.map { abs($0.height - still.height) <= 2 } ?? false },
-                "the card per frame, \(frames), once still \(still)")
+                "the card per frame, \(frames), once still \(still); the frames without one in \(kept)")
         let buttons = [before.button] + frames.compactMap(\.card?.button)
         #expect(zip(buttons, buttons.dropFirst()).allSatisfy { $1 >= $0 - 1 }, "its button per frame from before: \(buttons)")
     }
@@ -479,10 +489,16 @@ extension ChatScreenTests {
             return g - r > 0.3 && b > 0.4
         }
         guard let first = teal.first, let last = teal.last else { return nil }
-        // The hairline, a gray between the card's ground and ink, past the end of its row of controls.
+        // Sample the separator across the empty margin beyond the button. At 1x a single
+        // column on a rounded corner can lose the stroke to antialiasing between rows.
+        let margin = Int((cardEnd.width - 15) * scale)..<Int((cardEnd.width - 10) * scale)
+        func ink(_ x: Int, _ y: Int) -> Double {
+            guard rows.contains(y) else { return 0 }
+            let (r, g, b) = color(x, y)
+            return max(r, g, b) - min(r, g, b) < 0.04 && (r + g + b) / 3 > 0.5 ? 1 - (r + g + b) / 3 : 0
+        }
         func hairline(_ y: Int) -> Bool {
-            let (r, g, b) = color(Int((cardEnd.width - 10) * scale), y)
-            return max(r, g, b) - min(r, g, b) < 0.04 && (r + g + b) / 3 > 0.5 && (r + g + b) / 3 < 0.94
+            margin.count { ink($0, y) + ink($0, y + 1) > 0.06 } >= 2
         }
         guard let top = rows.prefix(first).last(where: hairline), let bottom = rows.suffix(from: last).first(where: hairline)
         else { return nil }
@@ -559,7 +575,9 @@ extension ChatScreenTests {
             frame.cacheDisplay(in: area, to: bitmap)
             return bitmap
         }
-        func parts() throws -> Parts { Parts(held: try picture(held), toolbar: try picture(toolbar), card: try picture(cardEnd)) }
+        // The field ends 16 points inside the card. Anchor the crop to the actual layout.
+        let end = cardEnd.offsetBy(dx: (field.maxX + 16 - cardEnd.maxX).rounded(), dy: 0)
+        func parts() throws -> Parts { Parts(held: try picture(held), toolbar: try picture(toolbar), card: try picture(end)) }
         var opening = Opening(before: try parts(), field: field, still: try parts(), foot: field.minY)
         state.sendDraft()
         // The server takes the message in a turn of the app's own on the main actor; the window
@@ -604,7 +622,7 @@ extension ChatScreenTests {
         }
         // Installed, as a model that runs is, so that its name opens the models' menu.
         try fake.install("example/Model")
-        let state = fake.state(keychain: Keychain(service: "Splash Tests"))
+        let state = fake.state()
         await state.launch()
         state.server.start("example/Model", settings: ServeSettings(values: ["--port": String(fake.port)]))
         try await waitFor(state.server.phase == .ready, "ready")
@@ -788,7 +806,11 @@ extension ChatScreenTests {
         let returning = try frames()
         pump(0.5)
         let foot = try Self.field(in: window).minY
-        #expect(returning.contains { $0.composer > foot + 50 }, "the composer moves to the foot: \(returning)")
+        if Motion.reduced {
+            #expect(returning.allSatisfy { $0.composer == foot && $0.shown == 1 }, "the conversation returns at once: \(returning)")
+        } else {
+            #expect(returning.contains { $0.composer > foot + 50 }, "the composer moves to the foot: \(returning)")
+        }
         // Within the few points the end of its animation takes.
         #expect(returning.allSatisfy { $0.shown == 0 || abs($0.composer - foot) < 5 },
                 "the transcript before the composer is at the foot: \(returning)")
@@ -942,7 +964,7 @@ extension ChatScreenTests {
         try JSONEncoder().encode(conversation).write(to: fake.chats.appending(path: "\(conversation.id.uuidString).json"))
         let model = "example/A-Model-Whose-Name-Is-Long-Enough-To-Fill-The-Server-Button-GGUF:Q4"
         try fake.install(model)
-        let state = fake.state(keychain: Keychain(service: "Splash Tests"))
+        let state = fake.state()
         defer { state.quit() }
         await state.launch()
         for step in ["loaded", "warm"] { FileManager.default.createFile(atPath: fake.root.appending(path: step).path, contents: nil) }

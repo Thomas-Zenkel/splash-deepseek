@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
 using namespace splash;
 using namespace splash::engine;
@@ -82,6 +83,86 @@ void testUnifiedElasticBudget() {
           "memory status did not name the working-set margin");
 }
 
+// Arenas that gave sharded selection's scratch back serve 128K
+// (model::ModelMemoryPlan::contextCapTokens): of a budget that holds more of
+// the model's window of 262,144 tokens, memory bounds that context, not the
+// window, and the memory plan in /status says so with that window.
+void testAContextCappedForTheScratchItLacksIsBoundByMemory() {
+  ModelMemoryProfile profile = model();
+  const EngineMemoryPlan whole = test::requireMemoryPlan(device(), profile);
+  require(whole.maximumContextTokens() > 131'072, "the profile's plan does not hold more than 128K of its window");
+  profile.footprint.runtime.shardedSelection = false;
+  profile.footprint.runtime.contextCapTokens = 131'072;
+  const EngineMemoryPlan capped = test::requireMemoryPlan(device(), profile);
+  const ContextBounds &bounds = capped.breakdown().contextBounds;
+  require(capped.maximumContextTokens() == 131'072 && bounds.window == 262'144 && bounds.resident == 131'072 &&
+              bounds.bound() == "memory",
+          "a context capped at 128K for the scratch it lacks served " + std::to_string(capped.maximumContextTokens()) +
+              " tokens bound by " + std::string(bounds.bound()) + ", window " + std::to_string(bounds.window));
+  const std::string json = test::jsonOf(capped);
+  require(json.find("\"model_name\":\"Qwen3.8-27B\",\"maximum_context_tokens\":262144,") != std::string::npos &&
+              json.find("\"context_bounds\":{\"window\":262144,\"resident\":131072,") != std::string::npos &&
+              json.find("\"bound\":\"memory\"}") != std::string::npos,
+          "the memory plan in /status does not name memory as the bound of a context capped for the scratch: " + json);
+}
+
+// What the budget holds a lone request beside more than its lane's state is
+// its KV capacity less the speculative scratch beside nothing, and an extent's
+// tokens less beside an extent's bytes, windowed or not.
+void testTheContextBesideMoreIsTheCapacityLessWhatItTakes() {
+  ModelMemoryProfile windowed = model();
+  windowed.targetKvLayout = {49, 4, 128, kv::Format::Int8, 0, false, 512, 0xffffull};
+  for (const ModelMemoryProfile &profile : {model(), windowed}) {
+    const EngineMemoryPlan plan = test::requireMemoryPlan(device(), profile);
+    const EngineMemoryBreakdown &budget = plan.breakdown();
+    const uint64_t scratch = model::ExecutionLimits::speculativeScratchTokens;
+    require(plan.residentTokensBeside(0) == budget.kvCapacityTokens - scratch &&
+                plan.residentTokensBeside(budget.dynamicBudgetBytes) == 0,
+            "the context beside nothing is not the KV capacity less the scratch");
+    const uint64_t lessExtent = plan.residentTokensBeside(budget.kvExtentBytes + budget.kvExtentPages * 32 *
+                                                                                     model::kLookupIndexTokenBytes);
+    require(lessExtent < budget.kvCapacityTokens - scratch &&
+                lessExtent + uint64_t{budget.kvExtentPages} * 32 >= budget.kvCapacityTokens - scratch,
+            "the context beside an extent more is not an extent's tokens less: " + std::to_string(lessExtent) +
+                " of " + std::to_string(budget.kvCapacityTokens));
+  }
+}
+
+// The requests a budget runs at once beside one of its served context are the
+// lanes whose states fit beside that request's KV: all of them beside a short
+// context; fewer beside a tight budget's whole context, with the most context
+// and the fewest bytes more that hold one more, each just enough.
+void testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne() {
+  const EngineMemoryPlan roomy = test::requireMemoryPlan(device(), model());
+  const EngineMemoryBreakdown &automatic = roomy.breakdown();
+  EngineMemoryPlan tight = test::requireMemoryPlan(
+      device(), model(), automatic.minimumRequiredBytes + 3 * automatic.laneStateBytes + automatic.kvExtentBytes / 2);
+  for (EngineMemoryPlan *plan : {&tight}) {
+    const EngineMemoryBreakdown &budget = plan->breakdown();
+    const uint32_t width = budget.maximumBatchWidth;
+    require(plan->noteConcurrentRequests(256) == width && budget.moreRequestsBytes == 0 &&
+                budget.moreRequestsContextTokens == 0,
+            "a short context did not leave every lane its state");
+    const uint32_t served = plan->maximumContextTokens();
+    const uint32_t requests = plan->noteConcurrentRequests(served);
+    const uint64_t beside = uint64_t{requests} * budget.laneStateBytes;
+    require(requests >= 1 && requests < width && budget.concurrentRequests == requests &&
+                plan->residentTokensBeside(beside) < served &&
+                budget.moreRequestsContextTokens == plan->residentTokensBeside(beside) &&
+                plan->residentTokensBeside(beside - budget.moreRequestsBytes) >= served &&
+                plan->residentTokensBeside(beside - budget.moreRequestsBytes + 1) < served,
+            "a tight budget's whole context did not hold fewer requests than lanes, with what one more needs: " +
+                std::to_string(requests) + " of " + std::to_string(width) + ", " +
+                std::to_string(budget.moreRequestsBytes) + " bytes more, context " +
+                std::to_string(budget.moreRequestsContextTokens));
+    require(plan->noteConcurrentRequests(budget.moreRequestsContextTokens) > requests,
+            "the context named for one more request did not hold one more");
+    plan->noteConcurrentRequests(served);
+    require(test::jsonOf(*plan).find("\"concurrent_requests\":" + std::to_string(requests)) != std::string::npos,
+            "the status does not report the requests the budget runs at once");
+  }
+}
+
 void testBf16BudgetAndStatus() {
   auto profile = model();
   profile.targetKvLayout.format = kv::Format::BFloat16;
@@ -147,12 +228,12 @@ void testMinimumRequiredBytesIsThePlans() {
     profile.targetKvLayout.format = format;
     const EngineMemoryPlan plan = test::requireMemoryPlan(device(), profile);
     const EngineMemoryBreakdown &budget = plan.breakdown();
-    require(minimumRequiredBytes(budget.fixedRuntimeBytes, budget.laneStateBytes,
-                                 profile.targetKvLayout) == budget.minimumRequiredBytes,
+    require(minimumRequiredBytes(budget.fixedRuntimeBytes, budget.laneStateBytes, profile.targetKvLayout,
+                                 budget.maximumBatchWidth) == budget.minimumRequiredBytes,
             "the minimum differs from the plan's");
   }
-  require(!minimumRequiredBytes(std::numeric_limits<uint64_t>::max(), 1,
-                                model().targetKvLayout),
+  require(!minimumRequiredBytes(std::numeric_limits<uint64_t>::max(), 1, model().targetKvLayout,
+                                model::ExecutionLimits::defaultLanes),
           "an overflowing minimum was not refused");
 }
 
@@ -281,19 +362,47 @@ void testReservesAreTheModelConstants() {
 }
 
 void testHardBudgetBoundaries() {
-  require(EngineMemoryPolicy::hardBudgetBytes(12 * kGiB, 0) == 11 * kGiB &&
-              EngineMemoryPolicy::hardBudgetBytes(12 * kGiB, 8 * kGiB) ==
+  require(EngineMemoryPolicy::hardBudgetBytes(12 * kGiB, 0, 16 * kGiB) == 11 * kGiB &&
+              EngineMemoryPolicy::hardBudgetBytes(12 * kGiB, 8 * kGiB, 16 * kGiB) ==
                   8 * kGiB &&
-              EngineMemoryPolicy::hardBudgetBytes(12 * kGiB, 16 * kGiB) ==
+              EngineMemoryPolicy::hardBudgetBytes(12 * kGiB, 16 * kGiB, 16 * kGiB) ==
                   11 * kGiB,
           "preflight ceiling disagrees with automatic or explicit policy");
-  require(EngineMemoryPolicy::hardBudgetBytes(0, 0) == 0 &&
-              EngineMemoryPolicy::hardBudgetBytes(kGiB, 1) == 0,
+  require(EngineMemoryPolicy::hardBudgetBytes(0, 0, 0) == 0 &&
+              EngineMemoryPolicy::hardBudgetBytes(kGiB, 1, 16 * kGiB) == 0,
           "insufficient working set underflowed the preflight ceiling");
   constexpr uint64_t maximum = std::numeric_limits<uint64_t>::max();
-  require(EngineMemoryPolicy::hardBudgetBytes(maximum, maximum) ==
+  require(EngineMemoryPolicy::hardBudgetBytes(maximum, maximum, maximum) ==
               maximum - EngineMemoryPolicy::workingSetMarginBytes(maximum),
           "maximum working set overflowed the preflight ceiling");
+}
+
+// A recommendation raised past 90% of the Mac's memory (iogpu.wired_limit_mb, #735's 124,518 MiB on a 128 GB M5 Max)
+// leaves the automatic budget at the Mac's memory less a tenth; an explicit --max-memory is the user's, capped by the
+// recommendation alone. On the Macs measured (recommendations as Metal reports them, no raised limit), nothing
+// changes: the budget is the recommendation less its margin.
+void testTheAutomaticBudgetLeavesATenthUnwired() {
+  constexpr uint64_t memory = 128 * kGiB, raised = 124'518ULL << 20;
+  const uint64_t recommended = raised - EngineMemoryPolicy::workingSetMarginBytes(raised);
+  require(EngineMemoryPolicy::hardBudgetBytes(raised, 0, memory) == memory - memory / 100 * 10,
+          "the automatic budget of a Mac with a raised wired limit left less than a tenth of its memory unwired: " +
+              std::to_string(EngineMemoryPolicy::hardBudgetBytes(raised, 0, memory)));
+  require(EngineMemoryPolicy::hardBudgetBytes(raised, 120 * kGiB, memory) == recommended &&
+              EngineMemoryPolicy::hardBudgetBytes(raised, 116 * kGiB, memory) == 116 * kGiB,
+          "an explicit --max-memory was held to the unwired floor, or past the recommendation");
+  struct Measured {
+    const char *mac;
+    uint64_t memory, recommendation;
+  };
+  constexpr Measured measured[] = {{"M4 16 GB", 16 * kGiB, 12'713'115'648},
+                                   {"M6 24 GB", 24 * kGiB, 19'069'665'280},
+                                   {"M5 Max 36 GB", 36 * kGiB, 30'150'672'384},
+                                   {"M5 Pro 48 GB", 48 * kGiB, 40'200'896'512},
+                                   {"M5 Pro 64 GB", 64 * kGiB, 55'662'788'608}};
+  for (const Measured &each : measured)
+    require(EngineMemoryPolicy::hardBudgetBytes(each.recommendation, 0, each.memory) ==
+                each.recommendation - EngineMemoryPolicy::workingSetMarginBytes(each.recommendation),
+            std::string("the unwired floor changed the budget of the ") + each.mac);
 }
 
 void testModelProvidedKvGeometry() {
@@ -314,17 +423,13 @@ void testModelProvidedKvGeometry() {
           "model-provided Q8 geometry is missing from status");
 }
 
-// A layout whose pages give up their windowed layers' K/V past every window
-// sizes one request's KV by Slim pages beside the Full ones its lane keeps:
-// its window's, a command's and one more, a group's where the routed
-// experts stream. Flint's 49 layers of 4 heads of 128, 35 of them windowed
-// over 512 keys, so hold about 3.5 times the pages in Slim form, and the
-// status names the Slim page and the floor; a layout without a window plans
-// and reports as it did. An extent holds pages of one form: the capacity's
-// Full pages take a whole Full extent and the rest whole Slim ones, which
-// fit the budget with no room for another, where on the 12 GiB device the
-// pages priced one by one would take 72 MiB more than it has.
-void testWindowedKvCostsSlimPages() {
+// A windowed layout's request holds whole only its lane's floor of blocks, its window's 16, a prefill chunk's 64
+// and one more, 81 blocks of a base page and a window unit, and past them each block's base page: Flint's 49
+// layers of 4 heads of 128, 35 of them windowed over 512 keys, take pages of its 14 layers no window bounds, a
+// window unit of 3 pages (7 slots unused). One request's KV is priced so in whole extents, with each block's
+// tokens' lookup index; it holds more than three times the tokens of pages of every layer, the status names the
+// floor in window pages, and a streamed group's 256 pages make the floor's command.
+void testWindowedKvCostsItsFloorWhole() {
   constexpr uint64_t windowedLayers = [] {
     uint64_t layers = (uint64_t{1} << 48) - 4;
     for (uint32_t layer = 5; layer < 48; layer += 4)
@@ -339,54 +444,69 @@ void testWindowedKvCostsSlimPages() {
   const EngineMemoryPlan windowedPlan = test::requireMemoryPlan(device(), flint);
   const EngineMemoryBreakdown &budget = windowedPlan.breakdown();
   const EngineMemoryBreakdown full = test::requireMemoryPlan(device(), unwindowed).breakdown();
-  const uint64_t fullBytes = 1'655'808, slimBytes = 473'088, extent = 128;
   const uint64_t available = budget.dynamicBudgetBytes - budget.laneStateBytes;
-  const auto extents = [&](uint64_t pages) { return (pages + extent - 1) / extent; };
-  const uint64_t taken =
-      extents(81) * extent * fullBytes + extents(budget.kvCapacityPages - 81) * extent * slimBytes;
-  // With each page's tokens' lookup index on the host.
-  const uint64_t index = 32 * model::kLookupIndexTokenBytes, held = taken + budget.kvCapacityPages * index;
-  require(budget.kvPageBytes == fullBytes && budget.kvSlimPageBytes == slimBytes && budget.kvWindowFloorPages == 81 &&
-              budget.kvExtentPages == extent && (budget.kvCapacityPages - 81) % extent == 0 &&
-              held <= available && available - held < extent * (slimBytes + index) && budget.kvCapacityBytes == taken &&
-              budget.kvCapacityPages > 3 * full.kvCapacityPages,
-          "a windowed layout's KV capacity is not its lane's Full pages and the Slim extents beside them");
-  require(full.kvSlimPageBytes == 0 && full.kvWindowFloorPages == 0 &&
-              full.kvCapacityBytes == uint64_t{full.kvCapacityPages} * fullBytes,
-          "a layout without a window planned Slim pages");
-  require(test::jsonOf(windowedPlan).find("\"kv_window\":{\"slim_page_bytes\":473088,\"floor_pages\":81}") !=
-                  std::string::npos &&
+  const uint64_t index = 32 * model::kLookupIndexTokenBytes, floor = 81, unit = 3;
+  const uint64_t blocks = budget.kvCapacityPages - unit * floor;
+  const uint64_t held = uint64_t{budget.kvCapacityPages} * budget.kvPageBytes + blocks * index;
+  require(budget.kvPageBytes == 473'088 && budget.kvWindowFloorPages == unit * floor &&
+              budget.kvCapacityPages % budget.kvExtentPages == 0 &&
+              budget.kvCapacityBytes == uint64_t{budget.kvCapacityPages} * budget.kvPageBytes &&
+              budget.kvCapacityTokens == blocks * 32 && held <= available &&
+              available - held < uint64_t{budget.kvExtentPages} * (budget.kvPageBytes + index) &&
+              budget.kvCapacityTokens > 3 * full.kvCapacityTokens,
+          "a windowed layout's KV capacity is not its lane's floor of whole blocks and base pages past it, in whole "
+          "extents");
+  const uint64_t runway = model::ExecutionLimits::runwayPages(flint.targetKvLayout.minimumExtentPages(),
+                                                              budget.maximumBatchWidth, 1 + unit);
+  require(budget.minimumDynamicBytes ==
+                  budget.laneStateBytes + runway * budget.kvPageBytes + runway / (1 + unit) * index &&
+              budget.kvSmallestExtentPages == flint.targetKvLayout.minimumExtentPages(),
+          "a windowed runway's window pages were charged a lookup index, or its extent went unreported");
+  require(full.kvWindowFloorPages == 0 &&
+              test::jsonOf(windowedPlan).find("\"kv_window\":{\"floor_pages\":243}") != std::string::npos &&
               test::jsonOf(test::requireMemoryPlan(device(), unwindowed)).find("kv_window") == std::string::npos,
-          "the status did not name the Slim pages of a windowed layout alone");
+          "the status did not name a windowed layout's floor alone, in window pages");
   flint.commandPages = 256;
-  require(test::requireMemoryPlan(device(), flint).breakdown().kvWindowFloorPages == 273,
-          "a streamed group's pages were not kept Full");
+  require(test::requireMemoryPlan(device(), flint).breakdown().kvWindowFloorPages == unit * 273,
+          "a streamed group's pages did not make the floor's command");
 }
 
 // The pool's extents leave the fewest of the budget's pages unused, the size
-// nearest the 128 MiB target on a tie, and a budget below the smallest
-// extent holds no pool.
+// nearest the 128 MiB target on a tie, never a multiple of a smaller size,
+// and a budget below the smallest extent holds no pool. Qwen4-35B's BF16
+// extents hold 128 to 288 pages: 1,568 pages take 224, which leave none;
+// 1,120 take 224, nearer the target than 160, which leave none either; 1,024
+// take 128, never 256, which leave none either but twice 128 pages. The
+// 35B's INT8 pools take extents of 256 pages, never 512.
 void testExtentSizeFollowsThePool() {
   ModelMemoryProfile compact = model();
   compact.targetKvLayout = {10, 2, 256};
+  compact.footprint.visionWeightsBytes = 0;
+  ModelMemoryProfile indexed = compact;
+  indexed.targetKvLayout = test::sparseKvLayout();
+  indexed.targetKvLayout.attentionLayers = 10;
+  indexed.targetKvLayout.format = kv::Format::BFloat16;
   const EngineMemoryBreakdown reference =
       test::requireMemoryPlan(device(), compact).breakdown();
-  const auto planFor = [&](uint64_t pages) {
+  const auto planFor = [&](const ModelMemoryProfile &profile, uint64_t pages) {
     return evaluateEngineMemoryPlan(
-        device(), compact,
+        device(), profile,
         reference.fixedRuntimeBytes + reference.laneStateBytes +
-            pages * (reference.kvPageBytes + 32 * model::kLookupIndexTokenBytes));
+            pages * (profile.targetKvLayout.bytesPerModelPage() + 32 * model::kLookupIndexTokenBytes));
   };
-  for (const auto [pages, extent] :
-       std::array<std::array<uint64_t, 2>, 4>{{{10'240, 512}, {10'496, 256},
-                                              {10'751, 256}, {511, 256}}}) {
-    const auto result = planFor(pages);
-    require(result.plan && result.plan->breakdown().kvExtentPages == extent &&
-                result.plan->breakdown().kvCapacityPages == pages - pages % extent &&
-                result.plan->breakdown().kvExtentBytes == extent * 332'800,
-            "the extent size does not leave the fewest pool pages over");
+  for (const auto &[profile, pages, extent] :
+       {std::tuple{compact, 10'240, 256}, {compact, 10'751, 256}, {compact, 511, 256}, {indexed, 1'568, 224},
+        {indexed, 288, 288}, {indexed, 1'120, 224}, {indexed, 1'024, 128}}) {
+    const auto result = planFor(profile, pages);
+    require(result.plan && result.plan->breakdown().kvExtentPages == uint32_t(extent) &&
+                result.plan->breakdown().kvCapacityPages == uint32_t(pages - pages % extent) &&
+                result.plan->breakdown().kvExtentBytes ==
+                    uint64_t(extent) * profile.targetKvLayout.bytesPerModelPage(),
+            "a pool of " + std::to_string(pages) + " pages takes extents of " +
+                std::to_string(result.plan ? result.plan->breakdown().kvExtentPages : 0) + ", not " +
+                std::to_string(extent) + ", which leave the fewest pages over");
   }
-  const auto tooSmall = planFor(255);
+  const auto tooSmall = planFor(compact, 255);
   require(!tooSmall.plan && tooSmall.status.code == BudgetErrorCode::KvPoolDoesNotFit &&
               tooSmall.status.breakdown.minimumDynamicBytes ==
                   reference.laneStateBytes + 256 * (332'800 + 32 * model::kLookupIndexTokenBytes),
@@ -407,7 +527,7 @@ constexpr Mac kStudio{"M5 Max 36 GB", 36 * kGiB, 30'150'672'384, 32 * kGiB};
 constexpr Mac kM5Pro{"M5 Pro 64 GB", 64 * kGiB, 55'662'788'608, 32 * kGiB};
 constexpr Mac kMacs[] = {kM6, kStudio, kM5Pro};
 
-uint64_t hardBudget(const Mac &mac) { return EngineMemoryPolicy::hardBudgetBytes(mac.workingSet, 0); }
+uint64_t hardBudget(const Mac &mac) { return EngineMemoryPolicy::hardBudgetBytes(mac.workingSet, 0, mac.memory); }
 
 DeviceCapabilities deviceOf(const Mac &mac) {
   DeviceCapabilities result = device();
@@ -542,8 +662,13 @@ void testHotBlockCacheIsDefinedOnce() {
   const KvSpillPlan spill = requirePlan(kFlashNext.inputs(kM5Pro)).spill;
   const kv::Layout layout = test::sparseKvLayout();
   require(spill.enabled && spill.laneSlots == 8'192 && spill.hotFloorBytes == 6 * 256 * layout.kvBytesPerModelPage() &&
-              spill.hotFloorBytes == 613'416'960 && spill.hotTargetBytes == spill.hotFloorBytes,
+              spill.hotFloorBytes == 613'416'960,
           "the hot floor is not requiredSlots(1) in whole extents");
+  // Without --sparse-kv-memory its target is what the readers' memory holds,
+  // up to its limit, never below its floor.
+  require(spill.hotTargetBytes >= spill.hotFloorBytes && spill.hotTargetBytes <= spill.hotLimitBytes &&
+              spill.hotTargetBytes == std::min(spill.hotLimitBytes, spill.readerBytes()),
+          "the hot cache's automatic target is not the readers' memory up to its limit");
   require(spill.indexRunwayBytes == 256 * layout.indexBytesPerModelPage() && spill.densePages == 64 &&
               spill.windowPages == 64 && spill.groupPages == 256,
           "the spill floors' pages are not the shape's");
@@ -657,6 +782,211 @@ void testDense35BKeepsMainsPlan() {
   }
 }
 
+// KV beside another charge always uses the extents of the actual pool.
+// With vision and a choice of 256 or 512 pages giving the same capacity,
+// growing from 1,023 to 1,024 affordable pages must not double the first
+// allocation. The image budget left for a small prompt cannot drop.
+void testVisionRetainsTheSmallerAllocationAtATie() {
+  ModelMemoryProfile profile = model();
+  profile.targetKvLayout = {10, 2, 256};
+  const auto page = profile.targetKvLayout.bytesPerModelPage() + 32 * model::kLookupIndexTokenBytes;
+  const auto fixed = profile.fixedRuntimeBytes() + profile.footprint.runtime.laneStatePlannedAllocatedBytes;
+  const auto smaller = test::requireMemoryPlan(device(), profile, fixed + 1024 * page - 1);
+  const auto larger = test::requireMemoryPlan(device(), profile, fixed + 1024 * page);
+  const uint64_t vision = 512 * page + 1;
+  require(smaller.breakdown().kvCapacityPages == 768 && larger.breakdown().kvCapacityPages == 1024 &&
+              smaller.residentTokensBeside(vision, true) > 1849 &&
+              larger.residentTokensBeside(vision, true) >= smaller.residentTokensBeside(vision, true),
+          "one more byte of memory made an image prompt stop fitting");
+}
+
+// A pool takes the extent size that leaves the fewest of its budget's pages
+// over, and a larger budget may take one that leaves more of what an image
+// leaves: Qwen4-35B's BF16 pool of 1,119 affordable pages takes extents of
+// 128, whose whole extents hold 1,024 pages beside 56 MiB of images, and one
+// of 1,120 takes extents of 224, which hold 896 there. A lone request holds
+// the whole extents of its own pool beside its images, and no more than any
+// larger budget's pool holds, so that, in INT8, BF16 and NVFP4, indexed or
+// windowed, with vision or without, more memory never holds less beside the
+// same images, every pool keeps extents of the ordinary sizes, and its text
+// capacity stays the best fit of its pages.
+void testCapacityBesideImagesNeverFallsWithMoreMemory() {
+  kv::Layout indexed = test::sparseKvLayout();
+  indexed.attentionLayers = 10;
+  const uint64_t scratch = model::ExecutionLimits::speculativeScratchTokens;
+  {
+    ModelMemoryProfile profile = model();
+    profile.targetKvLayout = indexed;
+    profile.targetKvLayout.format = kv::Format::BFloat16;
+    const uint64_t page = profile.targetKvLayout.bytesPerModelPage() + kv::kPageTokens * model::kLookupIndexTokenBytes;
+    const uint64_t fixed = profile.fixedRuntimeBytes() + profile.footprint.runtime.laneStatePlannedAllocatedBytes;
+    const EngineMemoryPlan smaller = test::requireMemoryPlan(device(), profile, fixed + 1'119 * page);
+    const EngineMemoryPlan larger = test::requireMemoryPlan(device(), profile, fixed + 1'120 * page);
+    const uint64_t smallerRoom = (1'119 * page - 56 * kMiB) / page, largerRoom = (1'120 * page - 56 * kMiB) / page;
+    const uint64_t held = smaller.residentTokensBeside(56 * kMiB, true);
+    require(smaller.breakdown().kvExtentPages == 128 && smallerRoom - smallerRoom % 128 == 1'024 &&
+                larger.breakdown().kvExtentPages == 224 && largerRoom - largerRoom % 224 == 896 &&
+                held <= larger.residentTokensBeside(56 * kMiB, true) &&
+                larger.residentTokensBeside(56 * kMiB, true) <= 896 * kv::kPageTokens - scratch,
+            "a page more of budget held fewer tokens beside 56 MiB of images: " +
+                std::to_string(larger.residentTokensBeside(56 * kMiB, true)) + " after " + std::to_string(held));
+  }
+  std::array<kv::Layout, 4> layouts{indexed, indexed, indexed,
+                                    {49, 4, 128, kv::Format::Int8, 0, false, 512, 0xffffull}};
+  layouts[1].format = kv::Format::BFloat16;
+  layouts[2].format = kv::Format::Nvfp4;
+  for (const kv::Layout &layout : layouts)
+    for (const bool vision : {true, false}) {
+      ModelMemoryProfile profile = model();
+      profile.targetKvLayout = layout;
+      if (!vision)
+        profile.footprint.visionWeightsBytes = 0;
+      const uint32_t floorBlocks = kvWindowFloorBlocks(layout, profile.commandPages);
+      const uint64_t page = layout.bytesPerModelPage() + kv::kPageTokens * model::kLookupIndexTokenBytes;
+      const uint64_t fixed = profile.fixedRuntimeBytes() + profile.footprint.runtime.laneStatePlannedAllocatedBytes;
+      const std::array<uint64_t, 2> images{56 * kMiB, uint64_t{layout.minimumExtentPages()} * page + 1};
+      std::array<uint64_t, 2> least{};
+      uint64_t capacity = 0;
+      // Budgets a page and a seventh apart, so that a budget's pages and
+      // those beside an image grow in either order, from the smallest pool
+      // to one of every extent size beyond 56 MiB of pages twice over.
+      const uint64_t first = fixed + uint64_t{layout.minimumExtentPages()} * page;
+      for (uint64_t limit = first; limit < first + 56 * kMiB + 2 * uint64_t{layout.maximumExtentPages()} * page;
+           limit += page + page / 7) {
+        const EngineMemoryPlanResult result = evaluateEngineMemoryPlan(device(), profile, limit);
+        if (!result.plan) {
+          require(!capacity, "a budget past one that held a plan held none");
+          continue;
+        }
+        const EngineMemoryBreakdown &budget = result.plan->breakdown();
+        const uint32_t extent = budget.kvExtentPages;
+        const uint64_t budgetPages = kvPagesWithin(layout, budget.dynamicBudgetBytes - budget.laneStateBytes,
+                                                   floorBlocks, 1);
+        require(extent == layout.extentPagesFor(budgetPages) && extent >= layout.minimumExtentPages() &&
+                    extent <= layout.maximumExtentPages() &&
+                    budget.kvSmallestExtentPages == layout.minimumExtentPages() &&
+                    budget.kvCapacityPages == kvCapacityPagesFor(layout, budgetPages) &&
+                    budget.kvCapacityPages >= capacity,
+                "a pool left its ordinary extents or its best fit, or more memory held less text");
+        capacity = budget.kvCapacityPages;
+        for (size_t index = 0; index < images.size(); ++index) {
+          const uint64_t tokens = result.plan->residentTokensBeside(images[index], true);
+          const uint64_t room =
+              kvPagesWithin(layout, budget.dynamicBudgetBytes - budget.laneStateBytes - std::min(images[index],
+                            budget.dynamicBudgetBytes - budget.laneStateBytes), floorBlocks, 1);
+          const uint64_t held = tokens ? kvBlockPages(layout, (tokens + scratch) / kv::kPageTokens, floorBlocks) : 0;
+          require(tokens >= least[index] && held <= room - room % extent,
+                  "beside " + std::to_string(images[index]) + " bytes of images a budget of " +
+                      std::to_string(limit) + " bytes holds " + std::to_string(tokens) + " tokens, a smaller one " +
+                      std::to_string(least[index]) + ", or more than its pool's whole extents");
+          least[index] = tokens;
+        }
+      }
+      require(capacity, "no budget held a plan");
+    }
+}
+
+// What one request holds beside more than its lane's state, a lone one's
+// claims beside its images (Engine::imagesFit) and one beside the states of
+// the requests the plan runs at once (noteConcurrentRequests), is counted in
+// the extents the pool allocates, the most whole ones the room holds: the
+// 35B's pool on the M6 took extents of 512 pages, of the 256 and 512 its
+// layout allows, and an extent size of the smaller room's own, 256 pages
+// beside 56 MiB of images, counted 221,169 tokens where the pool held
+// 212,977, so an image prompt between the two took its images' memory, made
+// the governor reclaim every cached prefix and failed for its KV. Its pool,
+// with vision or without, now takes the 256 pages that leave as few of its
+// budget over as 512 (kv::Layout::extentPagesFor), whose whole extents hold
+// those 221,169. A store of streamed experts gives a lone request's claims
+// what it holds above its floor.
+void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
+  const EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(kM6), k35BQ2.profile());
+  const EngineMemoryBreakdown &budget = plan.breakdown();
+  auto text = k35BQ2.profile();
+  text.footprint.targetWeightsBytes += std::exchange(text.footprint.visionWeightsBytes, 0);
+  const EngineMemoryPlan original = test::requireMemoryPlan(deviceOf(kM6), text);
+  require(original.breakdown().kvExtentPages == 256 && original.residentTokensBeside(56 * kMiB, true) == 221'169 &&
+              original.maximumContextTokens() == plan.maximumContextTokens(),
+          "the 35B's text plan on the M6 does not take the 256-page extents that hold as much as 512");
+  require(budget.kvExtentPages == 256 && budget.kvSmallestExtentPages == 256 && !budget.hostHeldBackBytes,
+          "the 35B's pool on the M6 does not take extents of 256 pages, which leave as few over as 512");
+  const uint64_t extent = uint64_t{budget.kvExtentPages} * (budget.kvPageBytes + 32 * model::kLookupIndexTokenBytes);
+  const uint64_t room = budget.dynamicBudgetBytes - budget.laneStateBytes;
+  const auto held = [&](uint64_t beside) {
+    const uint64_t tokens = (room - beside) / extent * budget.kvExtentPages * 32;
+    return tokens > model::ExecutionLimits::speculativeScratchTokens
+               ? tokens - model::ExecutionLimits::speculativeScratchTokens
+               : 0;
+  };
+  require(plan.residentTokensBeside(56 * kMiB, true) == 221'169,
+          "beside 56 MiB of images a lone request holds " + std::to_string(plan.residentTokensBeside(56 * kMiB, true)) +
+              " tokens, not the 221,169 the pool's extents hold");
+  for (uint64_t beside = 0; beside <= room; beside += kMiB)
+    for (const bool lone : {false, true})
+      require(plan.residentTokensBeside(beside, lone) == held(beside),
+              "beside " + std::to_string(beside / kMiB) + " MiB more " + (lone ? "a lone" : "one") +
+                  " request holds " + std::to_string(plan.residentTokensBeside(beside, lone)) + " tokens, not the " +
+                  std::to_string(held(beside)) + " the pool's extents hold");
+  // With 2 GiB of a store above the floor it starts at, the plan's context
+  // is less, and a lone request holds its pool's extents of the room with
+  // those 2 GiB beside its images.
+  ModelMemoryProfile streamed = k35BQ2.profile();
+  streamed.footprint.hostHeldBackBytes = 2 * kGiB;
+  const EngineMemoryPlan store = test::requireMemoryPlan(deviceOf(kM6), streamed);
+  const EngineMemoryBreakdown &shrinks = store.breakdown();
+  const uint64_t storeExtent =
+      uint64_t{shrinks.kvExtentPages} * (shrinks.kvPageBytes + 32 * model::kLookupIndexTokenBytes);
+  const auto inExtents = [&](uint64_t bytes) {
+    return bytes / storeExtent * shrinks.kvExtentPages * 32 - model::ExecutionLimits::speculativeScratchTokens;
+  };
+  const uint64_t lone = inExtents(shrinks.dynamicBudgetBytes + 2 * kGiB - shrinks.laneStateBytes - 56 * kMiB);
+  require(store.maximumContextTokens() < plan.maximumContextTokens() &&
+              store.residentTokensBeside(56 * kMiB, true) == lone &&
+              store.residentTokensBeside(56 * kMiB) ==
+                  inExtents(shrinks.dynamicBudgetBytes - shrinks.laneStateBytes - 56 * kMiB) &&
+              lone > store.residentTokensBeside(56 * kMiB),
+          "beside 56 MiB of images and a store 2 GiB above its floor, which its claims shrink it to, a lone "
+          "request holds " + std::to_string(store.residentTokensBeside(56 * kMiB, true)) + " tokens, not " +
+              std::to_string(lone));
+}
+
+// A runtime of eight lanes is planned as eight: its arenas, which hold
+// 191.6 MB more decode and 1.0 MB more prefill than four lanes' on the 35B
+// (model::plannedDecodeBytes, Apple10), and their KV runway are in the plan
+// and its minimum. Where memory bounds the context, the 35B's on a 24 GB M6, the
+// plan offers less than four lanes' and carries what four would leave
+// (EngineMemoryPlan::compareDefaultLanes); where it holds the window beside
+// them, a 36 GB M5 Max's, it carries nothing.
+void testEightLanesArePlannedAsEight() {
+  constexpr uint64_t kDecode = 191'643'648, kPrefill = 1'015'808;
+  for (const auto &[mac, target, costs] : {std::tuple{kM6, k35BQ2, true}, {kStudio, k35BQ4, false}}) {
+    const EngineMemoryPlan four = test::requireMemoryPlan(deviceOf(mac), target.profile());
+    Target wide = target;
+    wide.chunk.sharedDecodePlannedAllocatedBytes += kDecode;
+    wide.chunk.sharedPrefillPlannedAllocatedBytes += kPrefill;
+    wide.chunk.lanes = 8;
+    EngineMemoryPlan eight = test::requireMemoryPlan(deviceOf(mac), wide.profile());
+    const EngineMemoryBreakdown &a = four.breakdown(), &b = eight.breakdown();
+    const uint32_t extent = target.layout.minimumExtentPages();
+    const uint64_t runway =
+        (model::ExecutionLimits::runwayPages(extent, 8, 1) - model::ExecutionLimits::runwayPages(extent, 4, 1)) *
+        (target.layout.bytesPerModelPage() + kv::kPageTokens * model::kLookupIndexTokenBytes);
+    require(a.maximumBatchWidth == 4 && b.maximumBatchWidth == 8 &&
+                b.fixedRuntimeBytes == a.fixedRuntimeBytes + kDecode + kPrefill &&
+                b.minimumRequiredBytes == a.minimumRequiredBytes + kDecode + kPrefill + runway,
+            std::string("eight lanes of the 35B on the ") + mac.name + " were not planned as eight");
+    require((eight.maximumContextTokens() < four.maximumContextTokens()) == costs,
+            std::string("eight lanes of the 35B on the ") + mac.name + (costs ? " cost no" : " cost") + " context");
+    eight.compareDefaultLanes(four, eight.maximumContextTokens(), 0);
+    require(b.defaultLanesContextTokens == (costs ? four.maximumContextTokens() : 0),
+            std::string("eight lanes of the 35B on the ") + mac.name + " did not carry four lanes' context");
+    // A --max-context both hold is served alike: nothing to say.
+    eight.compareDefaultLanes(four, 65'536, 65'536);
+    require(b.defaultLanesContextTokens == 0,
+            std::string("eight lanes of the 35B on the ") + mac.name + " said a cost a 64K context does not pay");
+  }
+}
+
 // An explicit context loads every expert of the 35B where main holds it so
 // on the M6, beside the SSD cache's state staging up to main's 229,361
 // tokens, and without it up to main's context then (the automatic SSD cache
@@ -708,6 +1038,159 @@ void testDenseExplicitContextStreamsExperts() {
   require(context(streamed.expertBytes, 12 * kGiB) >= 65'536 &&
               context(streamed.expertBytes + page, 12 * kGiB) < 65'536,
           "streaming experts did not keep exactly the first 64K tokens resident");
+}
+
+// A windowed target whose experts stream gets the KV its request asked for, in the layout's own extents, and the
+// experts take the rest: its capacity holds the requested context with its speculative rows, and less than one
+// extent of pages more.
+void testAWindowedRequestGetsItsKvAndTheExpertsTheRest() {
+  constexpr uint64_t windowedLayers = [] {
+    uint64_t layers = (uint64_t{1} << 48) - 4;
+    for (uint32_t layer = 5; layer < 48; layer += 4)
+      layers &= ~(uint64_t{1} << layer);
+    return layers;
+  }();
+  Target windowed = k35BQ2;
+  windowed.layout = {49, 4, 128, kv::Format::Int8, 0, false, 512, windowedLayers};
+  // Where the experts stream, a lane's floor holds a streamed group's command (RuntimeResources).
+  const uint32_t group = 4 * 2048 / kv::kPageTokens, floor = kvWindowFloorBlocks(windowed.layout, group);
+  for (const uint32_t context : {4'096u, 8'192u, 16'384u}) {
+    StreamedMemoryInputs tight = windowed.inputs(kM6);
+    tight.hardBudgetBytes = 12 * kGiB;
+    tight.requestedContextTokens = context;
+    const StreamedMemoryPlan plan = requirePlan(tight);
+    require(plan.expertBytes && plan.expertBytes < windowed.experts.allBytes,
+            "the windowed target's experts did not stream");
+    ModelMemoryProfile profile = windowed.profile(plan.expertBytes);
+    profile.commandPages = group;
+    const EngineMemoryBreakdown budget = test::requireMemoryPlan(deviceOf(kM6), profile, 12 * kGiB).breakdown();
+    const uint64_t blocks = pagesOf(context + SPLASH_SPECULATIVE_SCRATCH_TOKENS);
+    const uint64_t pages = kvBlockPages(windowed.layout, blocks, floor);
+    require(budget.kvCapacityTokens >= blocks * kv::kPageTokens && budget.kvCapacityPages >= pages &&
+                budget.kvCapacityPages < pages + 2 * uint64_t{budget.kvExtentPages},
+            "a windowed request did not get the KV it asked for in the layout's extents, or the experts left it more");
+  }
+}
+
+// The 48 GB Mac the harness checks Flint and Inkling-2-Mini on, capped.
+constexpr Mac k48g{"M5 Pro 48 GB", 48 * kGiB, 40'200'896'512, 32 * kGiB};
+
+// A windowed target at the cap and context its capped harness checks run with, one lane, as /status reports it
+// at 85015a6d: its images without the routed experts, its arenas, lane state and KV layout, its experts in their
+// slots, a cached state's bytes and the expert store's slot.
+struct CappedTarget final {
+  Target target;
+  uint64_t capMiB;
+  uint32_t context;
+  uint64_t stateBytes, slotBytes;
+
+  // The stores' plan at `capBytes` with cached states of `stateBytes`, and the engine's beside its store of
+  // exactly the bytes planned, no slot's rounding left over: nullopt where either refuses, with why.
+  [[nodiscard]] std::pair<StreamedMemoryResult, std::optional<EngineMemoryBreakdown>>
+  planned(uint64_t capBytes, uint64_t states, std::string &refusal) const {
+    StreamedMemoryInputs inputs = target.inputs(k48g);
+    inputs.hardBudgetBytes = EngineMemoryPolicy::hardBudgetBytes(k48g.workingSet, capBytes, k48g.memory);
+    inputs.requestedContextTokens = context;
+    inputs.lanes = 1;
+    inputs.cachedStateBytes = states;
+    StreamedMemoryResult result = planStreamedMemory(inputs);
+    if (!result.plan) {
+      refusal = result.error;
+      return {std::move(result), std::nullopt};
+    }
+    ModelMemoryProfile profile = target.profile(result.plan->expertBytes);
+    profile.commandPages = 4 * 2048 / kv::kPageTokens;
+    profile.footprint.cachedStatesBytes = result.plan->cachedStatesBytes;
+    const EngineMemoryPlanResult engine = evaluateEngineMemoryPlan(deviceOf(k48g), profile, capBytes);
+    if (!engine.plan) {
+      refusal = engine.status.message;
+      return {std::move(result), std::nullopt};
+    }
+    return {std::move(result), engine.plan->breakdown()};
+  }
+};
+
+constexpr uint64_t kFlintWindowed = [] {
+  uint64_t layers = (uint64_t{1} << 48) - 4;
+  for (uint32_t layer = 5; layer < 48; layer += 4)
+    layers &= ~(uint64_t{1} << layer);
+  return layers;
+}();
+const CappedTarget kFlint{
+    {"flint-mixed-3-4bit", 1'290'059'776, 338'116'608, 0, {44'302'336, 643'776'512, 47'972'352, 1},
+     {44'302'336, 643'776'512, 47'972'352, 1}, 0,
+     kv::Layout{49, 4, 128, kv::Format::Int8, 0, false, 512, kFlintWindowed}, 262'144,
+     {.allBytes = 12'032 * 1'376'256ull, .minimumBytes = 2 * kGiB}, {}, std::nullopt},
+    18'674, 4'096, 2'359'296, 1'376'256};
+const CappedTarget kInkling2Mini{
+    {"Inkling-2-Mini", 1'829'076'992, 428'015'616, 639'844'352, {48'431'104, 1'154'072'576, 66'699'264, 1},
+     {48'431'104, 1'154'072'576, 66'699'264, 1}, 0,
+     kv::Layout{48, 8, 128, kv::Format::Int8, 0, false, 1'023, 0x7DF7DF7DF7DFull}, 1'010'000,
+     {.allBytes = 3'072 * 5'016'907ull, .minimumBytes = 2 * kGiB}, {}, std::nullopt},
+    19'222, 8'192, 4'571'136, 5'016'907};
+
+// A windowed target whose experts stream keeps room for cached states beside its exact K/V: as many as its
+// capacity holds the tails of (a tail is the window units of a state's window of blocks), taken from the
+// experts, so that the pool's last extent lands with them held. Without the room the plan left 1,537,008 bytes
+// past Flint's lane state and K/V at 18674M, less than one state of 2,359,296: the K/V reached its capacity
+// only with no cached state held, and a held state kept its third extent of 121,110,528 bytes out
+// (conv:left+nossd@on). The K/V capacity, the context and the floors do not move; the experts give the room.
+// Flint's 768 pages hold 16 tails of 16 blocks' 3 window pages, Inkling's 1,600 pages 10 of 32 blocks' 5.
+void testCachedStatesKeepTheirRoomBesideAnExactKv() {
+  for (const auto &[capped, states, capacityPages] : {std::tuple{kFlint, 16u, 768u}, {kInkling2Mini, 10u, 1'600u}}) {
+    const Target &target = capped.target;
+    std::string refusal;
+    const auto [result, budget] = capped.planned(capped.capMiB * kMiB, capped.stateBytes, refusal);
+    const auto [without, today] = capped.planned(capped.capMiB * kMiB, 0, refusal);
+    require(result.plan && budget && without.plan && today, std::string(target.name) + " refused: " + refusal);
+    const StreamedMemoryPlan &plan = *result.plan;
+    const uint64_t room = states * capped.stateBytes;
+    require(plan.expertBytes && plan.expertBytes < target.experts.allBytes && budget->kvCapacityPages == capacityPages &&
+                capacityPages / (target.layout.windowPages() * target.layout.windowUnitPages()) == states,
+            std::string(target.name) + ": the plan is not the one /status reports, or its tails are miscounted");
+    require(plan.cachedStatesBytes == room && budget->cachedStatesBytes == room &&
+                budget->dynamicBudgetBytes >= budget->laneStateBytes + budget->kvCapacityBytes + room,
+            std::string(target.name) + ": the K/V reaches its capacity only with fewer cached states held than its "
+                                       "capacity holds the tails of");
+    require(budget->kvCapacityPages == today->kvCapacityPages && budget->kvCapacityTokens == today->kvCapacityTokens &&
+                budget->contextBounds.resident == today->contextBounds.resident &&
+                without.plan->expertBytes - plan.expertBytes == room && !without.plan->cachedStatesBytes,
+            std::string(target.name) + ": the states' room moved the K/V or the context, or took other than itself "
+                                       "from the experts");
+  }
+  // Without a window a state pins no K/V: no room.
+  require(!kvCachedStates(k35BQ2.layout, 4'096), "a layout without a window kept room for cached states");
+}
+
+// A streamed request's allowance buys the capacity its requested context needs as the engine's plan finds it,
+// its lookup index priced as that plan prices it (kvPagesCost): the context served is at least the one
+// requested by construction, with no slack from the store's rounding to its slots. Priced for the blocks of
+// its budget pages instead, Inkling-2-Mini's allowance at 19222M fell a share of a block's index short of the
+// 1,600 pages it was to buy: the engine's plan found 1,599, whose largest whole extents are 1,536 pages, 8,192
+// tokens, a context of 8,177 against the 8,192 requested. At every cap a store's slot apart from 300 MiB below
+// to 300 MiB above each target's capped setting, the plan either refuses, saying what fits, or serves at least
+// the requested context.
+void testAStreamedRequestIsServedTheContextItAsked() {
+  for (const CappedTarget &capped : {kFlint, kInkling2Mini}) {
+    const uint64_t setting = capped.capMiB * kMiB;
+    uint32_t served = 0, refused = 0;
+    for (uint64_t cap = setting - 300 * kMiB; cap <= setting + 300 * kMiB; cap += capped.slotBytes) {
+      std::string refusal;
+      const auto [result, budget] = capped.planned(cap, capped.stateBytes, refusal);
+      if (!budget) {
+        require(!refusal.empty(), std::string(capped.target.name) + " refused a cap without saying what fits");
+        ++refused;
+        continue;
+      }
+      require(budget->contextBounds.maximum() >= capped.context,
+              std::string(capped.target.name) + " at " + std::to_string(cap) + " bytes serves " +
+                  std::to_string(budget->contextBounds.maximum()) + " tokens of the " + std::to_string(capped.context) +
+                  " requested");
+      ++served;
+    }
+    require(served > 100, std::string(capped.target.name) + " served too few caps of the sweep to judge it");
+    (void)refused;
+  }
 }
 
 // The 35B's context never shrinks as the budget grows: its experts load
@@ -1018,7 +1501,7 @@ void testSecondStagingBufferOnlyWhereFree() {
   require(bound.stagingBuffers == 1 && bound.readerBytes() == bound.hotTargetBytes,
           "the M6 at a 384K-token context staged a second buffer in the table's share");
   StreamedMemoryInputs capped = kFlashNext.inputs(kM5Pro);
-  capped.hardBudgetBytes = EngineMemoryPolicy::hardBudgetBytes(kM5Pro.workingSet, 44 * kGiB);
+  capped.hardBudgetBytes = EngineMemoryPolicy::hardBudgetBytes(kM5Pro.workingSet, 44 * kGiB, kM5Pro.memory);
   const StreamedMemoryPlan whole = requirePlan(capped);
   require(!whole.expertBytes && whole.tableBytes == kFlashNextTableShare && whole.spill.stagingBuffers == 2 &&
               whole.spill.readerBytes() > whole.spill.hotTargetBytes,
@@ -1092,6 +1575,26 @@ void testPlanSetsTheStoresFloor() {
           "the store's chunks above its floor moved the context or the KV the plan holds");
 }
 
+// What spilling serves is capped at 128K too where the arenas gave sharded
+// selection's scratch back: Flash-Next on the M6, whose spilling serves
+// 400,864 tokens of its window, the SSD cache's room, serves 128K bound by
+// memory.
+void testASpilledContextCappedForTheScratchItLacksIsBoundByMemory() {
+  const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(kM6));
+  ModelMemoryProfile profile = kFlashNext.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill);
+  profile.footprint.runtime.shardedSelection = false;
+  profile.footprint.runtime.contextCapTokens = 131'072;
+  const EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(kM6), profile);
+  const ContextBounds &bounds = plan.breakdown().contextBounds;
+  require(streamed.spill.enabled && bounds.resident <= 131'072 && bounds.spilled == 131'072 &&
+              bounds.disk > 131'072 && bounds.window == 1'010'000 && plan.maximumContextTokens() == 131'072 &&
+              bounds.bound() == "memory",
+          "Flash-Next's spilled context capped for the scratch it lacks serves " +
+              std::to_string(plan.maximumContextTokens()) + " tokens bound by " + std::string(bounds.bound()) +
+              " (resident " + std::to_string(bounds.resident) + ", spilled " + std::to_string(bounds.spilled) +
+              ", disk " + std::to_string(bounds.disk) + ", window " + std::to_string(bounds.window) + ")");
+}
+
 // The plan serves what spilling serves, the window where memory and the SSD
 // cache's room hold it, and admission's geometry follows the plan. The M5
 // Pro, whose experts load whole, holds one request's KV of the whole window
@@ -1122,6 +1625,64 @@ void testEnginePlanServesTheSpilledContext() {
               geometry.spillFloorBytes(32 * 100) == 100 * 423'936 &&
               geometry.spillFloorBytes(32 * 1'000) == 640 * 423'936 + 360 * 24'576,
           "a request's KV is not its pages, Full or Index");
+}
+
+// A target whose KV spills runs a request of a served context past its
+// resident one with that KV on the SSD cache, since no start holds it in
+// memory (Engine::placement), so the requests its plan runs at once beside one
+// are the lanes whose states fit beside what that request holds in memory: its
+// floor, its tokens' lookup index and its readers. Flash-Next runs its four so
+// on the M6 and the M5 Max. On the M5 Pro its served context is its resident
+// one, the whole window, whose KV a lone start keeps in memory, and beside
+// that KV no second lane's state fits: it runs one, and names 1,007,601
+// tokens for a second. In budgets 200 and 400 MiB below the M6's, its stores
+// as the M6's own budget plans them, it runs three, and the context and the
+// bytes named for a fourth each hold it, just. 200 MiB below, the context is
+// past the resident one, where spilling holds it (335,633 tokens); 400 MiB
+// below, spilling holds none past it beside the fourth lane's state, and the
+// context is what the Resident KV holds there (65,521), not the 90,929 the
+// Spill memory would hold, whose KV a lone start keeps in memory and at which
+// the plan runs two.
+void testASpillingTargetRunsItsLanesBesideTheServedContextsFloor() {
+  const auto profileOn = [](const Mac &mac) {
+    const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
+    return kFlashNext.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill);
+  };
+  for (const Mac &mac : kMacs) {
+    EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(mac), profileOn(mac));
+    const EngineMemoryBreakdown &budget = plan.breakdown();
+    const uint32_t served = plan.maximumContextTokens();
+    const bool spills = served > budget.contextBounds.resident;
+    require(spills == (mac.workingSet != kM5Pro.workingSet) &&
+                plan.residentTokensBeside(budget.laneStateBytes) < served &&
+                plan.noteConcurrentRequests(served) == (spills ? budget.maximumBatchWidth : 1) &&
+                budget.moreRequestsContextTokens == (spills ? 0 : 1'007'601) &&
+                (budget.moreRequestsBytes == 0) == spills,
+            std::string("Flash-Next's plan on the ") + mac.name + " runs " +
+                std::to_string(budget.concurrentRequests) + " requests at once beside one of its " +
+                std::to_string(served) + "-token context, naming " +
+                std::to_string(budget.moreRequestsContextTokens) + " tokens for one more");
+  }
+  const ModelMemoryProfile profile = profileOn(kM6);
+  for (const auto &[cut, past] : {std::pair{200 * kMiB, true}, {400 * kMiB, false}}) {
+    const uint64_t limit = hardBudget(kM6) - cut;
+    EngineMemoryPlan tight = test::requireMemoryPlan(deviceOf(kM6), profile, limit);
+    const uint32_t served = tight.maximumContextTokens();
+    const uint32_t requests = tight.noteConcurrentRequests(served);
+    const uint32_t context = tight.breakdown().moreRequestsContextTokens;
+    const uint64_t more = tight.breakdown().moreRequestsBytes;
+    const auto under = [&](uint64_t bytes) {
+      return test::requireMemoryPlan(deviceOf(kM6), profile, bytes).noteConcurrentRequests(served);
+    };
+    require(requests == 3 && (context > tight.breakdown().contextBounds.resident) == past &&
+                tight.noteConcurrentRequests(context) == 4 && tight.noteConcurrentRequests(context + 1) == 3 &&
+                under(limit + more) == 4 && under(limit + more - 1) == 3,
+            "Flash-Next " + std::to_string(cut / kMiB) +
+                " MiB below the M6's budget did not run three requests at once, with the most context and the "
+                "fewest bytes more that run four: " +
+                std::to_string(requests) + ", context " + std::to_string(context) + ", " + std::to_string(more) +
+                " bytes more");
+  }
 }
 
 // The resident context is the one a lone start takes: one request's KV in
@@ -1231,6 +1792,9 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
 int main() {
   try {
     testUnifiedElasticBudget();
+    testTheContextBesideMoreIsTheCapacityLessWhatItTakes();
+    testAContextCappedForTheScratchItLacksIsBoundByMemory();
+    testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne();
     testBf16BudgetAndStatus();
     testStateFormatStatus();
     testMinimumHoldsTheWarmupRunway();
@@ -1241,16 +1805,24 @@ int main() {
     testStreamedTableIsBudgeted();
     testReservesAreTheModelConstants();
     testHardBudgetBoundaries();
+    testTheAutomaticBudgetLeavesATenthUnwired();
     testModelProvidedKvGeometry();
-    testWindowedKvCostsSlimPages();
+    testWindowedKvCostsItsFloorWhole();
+    testVisionRetainsTheSmallerAllocationAtATie();
+    testCapacityBesideImagesNeverFallsWithMoreMemory();
     testExtentSizeFollowsThePool();
     testHotBlockCacheIsDefinedOnce();
     testFlashNextOnTheThreeMacs();
     testAutoStreamsTheTableWhereMemoryHoldsIt();
     testSpillAllowanceFollowsASmallerRequestedContext();
     testDense35BKeepsMainsPlan();
+    testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents();
+    testEightLanesArePlannedAsEight();
     testDenseExplicitContextKeepsMainsExperts();
     testDenseExplicitContextStreamsExperts();
+    testAWindowedRequestGetsItsKvAndTheExpertsTheRest();
+    testCachedStatesKeepTheirRoomBesideAnExactKv();
+    testAStreamedRequestIsServedTheContextItAsked();
     testDense35BContextGrowsWithTheBudget();
     testArenasFollowWhatStreams();
     testOverridesAndRefusals();
@@ -1262,6 +1834,8 @@ int main() {
     testServedPlanStagesAsTheSizedPlan();
     testPlanSetsTheStoresFloor();
     testEnginePlanServesTheSpilledContext();
+    testASpilledContextCappedForTheScratchItLacksIsBoundByMemory();
+    testASpillingTargetRunsItsLanesBesideTheServedContextsFloor();
     testResidentContextIsWhatALoneStartTakes();
     testContextBoundNames();
     testDeviceValidationNamesTheMacosFloor();

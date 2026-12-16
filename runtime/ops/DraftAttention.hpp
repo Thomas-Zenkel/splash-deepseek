@@ -9,6 +9,10 @@
 
 namespace splash::ops {
 
+// A draft's attention: its widths, its heads (one of the pairs the kernels
+// are compiled for, metal/abi/DraftAttention.h) and whether a block row sees
+// only the block rows up to its own (causal) or all of them; every row sees
+// the ring window it reaches either way.
 struct DraftAttentionShape final {
   uint32_t hiddenSize = 0;
   uint32_t dynamicSize = 0;
@@ -17,6 +21,7 @@ struct DraftAttentionShape final {
   uint32_t queryHeads = 0;
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
+  bool causal = false;
 
   bool operator==(const DraftAttentionShape &) const = default;
 };
@@ -29,22 +34,25 @@ struct DraftAttentionWorkspace final {
   uint64_t queryValuesBytes = 0;
 };
 
-// Constructed only by DraftAttention::plan so the shape, physical rows and
-// workspace cannot disagree. The grouped-queries tensor also carries the
-// split partials of the attention core behind the query rows, so the core
-// needs no device scratch beyond these tensors.
+// Constructed only by DraftAttention::plan so the shape, physical rows, split
+// count and workspace cannot disagree. The grouped-queries tensor also
+// carries the split partials of the attention core behind the query rows, so
+// the core needs no device scratch beyond these tensors.
 class DraftAttentionPlan final {
 public:
   [[nodiscard]] DraftAttentionShape shape() const noexcept { return shape_; }
   [[nodiscard]] uint32_t lanes() const noexcept { return lanes_; }
+  // The attention core's history splits of each (lane, query group).
+  [[nodiscard]] uint32_t splits() const noexcept { return splits_; }
   [[nodiscard]] DraftAttentionWorkspace workspace() const noexcept;
 
 private:
-  DraftAttentionPlan(DraftAttentionShape shape, uint32_t lanes)
-      : shape_(shape), lanes_(lanes) {}
+  DraftAttentionPlan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits)
+      : shape_(shape), lanes_(lanes), splits_(splits) {}
 
   DraftAttentionShape shape_;
   uint32_t lanes_;
+  uint32_t splits_;
 
   friend class DraftAttention;
 };
@@ -83,8 +91,9 @@ struct DraftDecodeAttentionBuffers final {
 
 class DraftAttention final {
 public:
-  [[nodiscard]] static DraftAttentionPlan plan(DraftAttentionShape shape,
-                                               uint32_t lanes);
+  // `lanes` lanes' plan whose attention core splits each (lane, query
+  // group)'s history `splits` ways (1 to SPLASH_DRAFT_ATTENTION_MOST_SPLITS).
+  [[nodiscard]] static DraftAttentionPlan plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits);
 
   static void addConvolution(metal::CommandGraph &graph,
                              DraftConvolutionBuffers buffers,
@@ -93,10 +102,32 @@ public:
   static void addPrepare(metal::CommandGraph &graph,
                          DraftPrepareBuffers buffers,
                          const DraftAttentionPlan &plan);
+  // The attention over each lane's history up to its cache length in
+  // `lengths`, a DraftAttentionBatchParams of this plan's, which the host
+  // (writeLengths) or the GPU (addAhead) writes before the step runs.
   static void addDecode(metal::CommandGraph &graph,
                         DraftDecodeAttentionBuffers buffers,
-                        std::span<const uint32_t> cacheLengths,
+                        const metal::MetalBuffer &lengths,
                         const DraftAttentionPlan &plan);
+  // Writes the attention's parameters of `plan` to `lengths` from the host,
+  // each lane's cache length of `cacheLengths` and the lanes past the plan's
+  // at zero, as addAhead writes them; no command that reads them may be in
+  // flight.
+  static void writeLengths(const metal::MetalBuffer &lengths,
+                           std::span<const uint32_t> cacheLengths,
+                           const DraftAttentionPlan &plan);
+  // The inputs of the draft step of `plan` that follows a verify, from what
+  // it left (metal/abi/DraftAttention.h DraftAheadParams): each lane's
+  // positions of its verify block in `positions` (a lane's kRopeRows, from
+  // `starts[lane]`, its position before the verify, plus the rows it
+  // retained, `retained`, a count a lane), its draft block's tokens in
+  // `tokens` (its anchor, the last of `outputTokens` it retained by its lane
+  // rows `laneRows`, then `maskToken`), and in `lengths` the attention's
+  // parameters with each lane's cache length, its first position.
+  static void addAhead(metal::CommandGraph &graph, metal::MetalBuffer retained, metal::MetalBuffer laneRows,
+                       metal::MetalBuffer outputTokens, metal::MetalBuffer tokens, metal::MetalBuffer positions,
+                       metal::MetalBuffer lengths, std::span<const uint32_t> starts, uint32_t maskToken,
+                       const DraftAttentionPlan &plan);
   // The context writers. A row of contextKv holds its keys, then its values
   // (kvHeads * headDimension each); its normalized, rotated keys and its
   // values go to its position's slot of the ring.

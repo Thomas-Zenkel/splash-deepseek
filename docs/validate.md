@@ -8,18 +8,34 @@ make install test-real test-http-real MODEL=mlx-community/Qwen3.8-27B-4bit
 `make check` needs no model weights, but it runs the Metal tests, so it needs a
 Mac that Splash supports: it runs the source checks, `check-native-cpu`,
 `check-native-metal`, `check-native-build`, the Python checks and `check-app`,
-the desktop app's tests (`swift test --package-path app`). `make
+the desktop app's tests (`swift test --package-path app --no-parallel`), one
+at a time, as a test that pumps the main thread holds every other main-actor
+test and the app's own tasks until it returns. `make
 check-native-cpu` builds production and runs native CPU tests without a GPU;
 `make check-native-metal` requires a supported Metal device and runs the kernel
 tests under shader validation, and the Linear pipeline resource check without
 it, then `test-sanitizers-metal`. They include loading small synthetic MLX,
-GGUF and vision sources and the GGUF kernels on synthetic tensors. `make
-check-native-build` builds every native test, benchmark and tool and runs
-none. Hosted CI runs the CPU checks, `check-native-build` and `check-app` in
-one job and `test-sanitizers` in another beside it. `make test-sanitizers`
-runs the CPU tests that start threads, the control plane's (`engine`,
-`native-engine-loop`, the cache, protocol and transport tests) among them,
-under AddressSanitizer with UndefinedBehavior and under ThreadSanitizer.
+GGUF and vision sources and the GGUF kernels on synthetic tensors.
+
+Run shader validation tests one at a time with full validation enabled.
+Concurrent Metal work can corrupt the int8 prefill sums during validation.
+Setting `MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0` can hide writes between
+partitions of a split projection.
+
+Tests for [LoRA updates](internals.md#lora-updates) cover the standalone correction
+(`lora-projection`), loading a PEFT adapter and checking the result against
+a CPU reference (`lora-peft`), and shared expert updates (`gguf-moe`).
+`ane-ffn` checks that an updated dense FFN stays on the GPU.
+
+`make check-native-build` builds every native test, benchmark and tool and
+runs none. Hosted CI runs the CPU checks and `check-native-build` in one job,
+`check-app` in another and `test-sanitizers` in four beside them, a part
+each (`test-sanitizers-asan`, `test-sanitizers-tsan`,
+`test-sanitizers-engine-sim-tsan` and `test-sanitizers-cache-property-tsan`).
+`make test-sanitizers` runs the CPU tests that start threads, the control
+plane's (`engine`, `native-engine-loop`, the cache, protocol and transport
+tests) among them, under AddressSanitizer with UndefinedBehavior and under
+ThreadSanitizer.
 `make test-sanitizers-metal` runs the Metal tests of the backend
 (`metal-backend`'s `behaviour` tests: its host-step runner shares each
 command's steps with the thread that encodes it) and of the
@@ -45,14 +61,14 @@ Makefiles and the real-model harnesses).
 The real-model targets run against an installation in this checkout's
 `install/models`: run `make install` with the same options first, or in the
 same command, as above. They take `MODEL` exactly as `splash serve --model`
-does, and `REVISION`, `DRAFT_MODEL` and `LANGUAGE_ONLY=1` as its `--revision`,
-`--draft-model` and `--language-only`:
+does, and `REVISION`, `DRAFT_MODEL`, `DRAFT_REVISION` and `LANGUAGE_ONLY=1` as
+its `--revision`, `--draft-model`, `--draft-revision` and `--language-only`:
 
 | Target | Runs |
 | --- | --- |
 | `verify-models` | the installer's restarts without the Hub, `verify --full`, and the record of the weight images (`dev/tools/installer_restarts.py`, `weight-digests` with `WEIGHT_DIGESTS_ARGS` added, such as `WEIGHT_DIGESTS_ARGS="--expert-memory 7G --ple-memory 2G"` to stream the routed experts and the PLE table, [Release check](#release-check)) |
-| `test-real` | vision parity with the family's fixture in `dev/tests/fixtures/vision-parity/` when the installation serves vision, and the native model runtime oracle, each of its three runs with `ORACLE_ARGS` added (`ORACLE_ARGS="--kv-format bf16"`, `"--expert-memory 16G"` or `"--max-context 1010000"`); for a block-sparse target their spill checks take the default prompts, two staging buffers, and 32K tokens with the default window, sizes that a `--spill-tokens` in `ORACLE_ARGS` replaces in all three (on a 24 GB Mac, `ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M"`; below) |
-| `test-http-real` | the HTTP frontend on an isolated server (`dev/tests/smoke_real.py`), whose greedy comparisons (a penalized greedy request repeats once its prompt is cached, `min_p` 1 answers as greedy) run where `/status` reports `verify_rows` `all`, which takes `HTTP_SMOKE_ARGS="--verify-rows all"`; where `/status` reports `reasoning_switch` `false` (Flint), it gives each request whose answer it checks room for the model's reasoning and leaves out the thinking budget's check; with `HTTP_SMOKE_ARGS="--persistent-cache --max-cache-disk 8G"`, instead of that smoke, the [persistent cache](server.md#persistent-cache) across a restart in a fresh cache directory: a clean stop, a restart that takes the restore point back, and a next turn that restores the prompt from disk; `release-check` runs both |
+| `test-real` | vision parity with the family's fixture in `dev/tests/fixtures/vision-parity/` when the installation serves vision, twice: under shader validation, which compares no embedding digests, and without it, which compares the fixture's pinned digests too; and the native model runtime oracle, its three runs, a fourth on a runtime of eight lanes (`--lanes 8`) and its sibling check on eight lanes (`--siblings-only`: a branched lane's path against the same step with its tree's other rows replaced, every expert tile on the staged tile), each with `ORACLE_ARGS` added (`ORACLE_ARGS="--kv-format bf16"`, `"--expert-memory 16G"` or `"--max-context 1010000"`); for a block-sparse target the spill checks of all but the sibling check take the default prompts, two staging buffers, and 32K tokens with the default window, sizes that a `--spill-tokens` in `ORACLE_ARGS` replaces in each (on a 24 GB Mac, `ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M"`; below) |
+| `test-http-real` | the HTTP frontend on an isolated server (`dev/tests/smoke_real.py`), whose greedy comparisons (a penalized greedy request repeats once its prompt is cached, `min_p` 1 answers as greedy) run where `/status` reports `verify_rows` `all`, which takes `HTTP_SMOKE_ARGS="--verify-rows all"`; where `/status` reports `reasoning_switch` `false` (Flint, Inkling 2), it gives each request whose answer it checks room for the model's reasoning and leaves out the thinking budget's check; with `HTTP_SMOKE_ARGS="--persistent-cache --max-cache-disk 8G"`, instead of that smoke, the [persistent cache](server.md#persistent-cache) across a restart in a fresh cache directory: a clean stop, a restart that takes the restore point back, and a next turn that restores the prompt from disk; `release-check` runs both |
 | `test-agent-real` | the five official clients through `splash serve` (`dev/tests/agent_real.py`), in `AGENT_SCENARIO` `complete` (the default) or `smoke` |
 | `test-release-real` | the HTTP smoke and all five clients on one `splash serve` |
 | `test-performance-real` | the native decode, partial-prefix and short-prompt benchmark, or with `BASELINE` its ABBA comparison with that build, in which both builds' `weight-digests` take `WEIGHT_DIGESTS_ARGS` (`dev/benchmarks/backend_regression.py`) |
@@ -74,6 +90,18 @@ phases are exempt: the cancellation phase (`cancel`), and the reference wave
 that compacts the conversation, whose summary request and the request after it
 share only the system prompt and tools. Replay points of unfinished requests
 evicted during a phase only print a warning.
+
+In both scenarios each client also fixes a seeded bug, in a project and
+session of its own (`bugfix`): the shop package of
+`dev/tests/fixtures/agent_bugfix/project`, whose `money.to_cents` reads "8.5"
+as 805 cents, so that three cart tests fail and the cause is found only by
+running the tests and following the cart into `shop/money.py`. It passes when
+the client ran the test command, changed `shop/money.py` alone by at most 6
+lines, and the project's tests pass, as do amounts the tests do not use. Each
+client tries once; a failure prints what the engine's `/status` says changed
+over the fix (requests completed and failed, restarts, cached prompt tokens
+reused, replay points lost), from which the reader tells an engine fault from
+the model's answer.
 
 `benchmark-backend` and `benchmark-decode-profile` take `MODEL` the same way.
 The models they are run with, one per family and source format:
@@ -113,13 +141,14 @@ limit and charge. A block-sparse target's spill check counts what it allocates
 at most before its first prompt, and where the budget leaves less room, stops
 there, naming both, an `--expert-memory` that fits where that store still
 loads, and a `--spill-tokens` that fits for the oracle's command run by hand:
-`ORACLE_ARGS` reaches all three runs of `test-real`, and a `--spill-tokens`
-there replaces the first two runs' default prompts and the third's 32K.
+`ORACLE_ARGS` reaches every run of `test-real`, and a `--spill-tokens`
+there replaces the first, second and fourth runs' default prompts and the
+third's 32K.
 Beside the weights, Qwen3.8-Flash-Next's default checks hold up to 4.3 GB and
 its 32K check about 5.9 GB. On the 24 GB M6 (11-02) a check's need as the
 oracle names it (up to 1866 MiB by default, 3382 MiB at 32K) and the expert
 store together fit in about 10440 MiB on a text installation and 9580 MiB on
-one that serves vision, so all three runs take
+one that serves vision, so every run takes
 `ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M"`, or
 `"--expert-memory 5632M --ple-memory 237M"` where the installation serves
 vision, whose default checks alone fit only up to about `7700M` of experts.
@@ -128,6 +157,15 @@ streams the PLE table unless `--ple-memory off`, the oracle loads it whole
 unless `--ple-memory` streams it, and its weights then need 37555 MiB, which
 it refuses at once on the M6 (11-03); `237M` is the row cache `splash serve`
 gives the table there, with which the 32K check passed.
+Qwen4-35B-A3B's UD-Q4_K_M target is 33555 MiB of GGUF, of which its PLE table
+is 10986 MiB and its routed experts 19233 MiB (12-03). `splash serve` leaves
+the table on the SSD behind a row cache of 2097152 rows in 199 MiB
+(`--ple-memory` auto, 12-08; 198 MiB before it counted its readers'
+buffers), but the oracle would load it whole, so every run takes
+`ORACLE_ARGS="--ple-memory 198M"`, and, on a Mac
+whose memory does not hold the experts beside the other 3336 MiB of weights and
+a check's need (any 24 GB Mac), the `--expert-memory` that the spill check
+names as well.
 
 The engine's `--kv-spill always`, which `splash serve` never passes, keeps
 the KV of every request of a block-sparse target on the SSD cache
@@ -184,9 +222,13 @@ the other. Per model, `release-check`:
   and requires the conversation's next turn to restore its prompt from disk
   (`test-http-real` with `HTTP_SMOKE_ARGS="--persistent-cache --max-cache-disk 8G"`);
 - compares this build with `BASELINE`, which must have another build
-  identity, in ABBA order (`test-performance-real`), every round after the
-  first to report a [Neural Engine share](internals.md#neural-engine-prefill) running that
-  share: output tokens and acceptance must be
+  identity, in ABBA order (`test-performance-real`), every round at one
+  [Neural Engine split](internals.md#neural-engine-prefill): a start of this
+  build before the rounds calibrates it (or recalls this Mac's record), every
+  round runs its share from its least chunk rows (a calibrated split of two
+  shares, one in one step and one in two, at the larger in both), each must
+  report the same share and rows, and the result names the split each round's
+  start logged; output tokens and acceptance must be
   identical (`EXPECT_OUTPUT_CHANGE=1` allows changed outputs with acceptance
   within 0.02; the benchmark verifies every row of a draft's block a lane
   (`--verify-rows all`), so outputs repeat and its times measure the
@@ -200,7 +242,8 @@ the other. Per model, `release-check`:
   and this build's
   memory plan must hold, without the Neural Engine split, at least the
   context the baseline's holds without it. `ANE_FFN_SHARE=SHARE` runs
-  every round at that share instead (0: the GPU alone).
+  every round at that share instead, which the split rounds to whole channel
+  units (0.44 of the 27B's 34 runs as 15 of them, 0.441; 0: the GPU alone).
 
 Where the Mac's memory cannot hold a model's weight images, or its largest
 Metal buffer cannot hold one of them, as for Qwen3.8-Flash-Next,
@@ -237,14 +280,22 @@ that model alone once the Mac has cooled.
 
 `.venv/bin/python dev/tools/kernel_identity.py BASELINE/build build` compares
 the AIR of each kernel the decode path may run in the two builds'
-`splash.metallib` (`--match` for others) and fails if any differs. The helpers
-a kernel's module defines are compared in the order they appear there, not by
-name: C++ names them for their template values, which a kernel template that
-gains a value renames without changing their code. So are the numbers of its
-lambdas' anonymous classes and its classes' names in the alias metadata, which
-the same change renames. So are its structs' names: the library's linker
-gives each struct layout the name of the first module's struct of that layout,
-so a struct of an existing layout added anywhere renames it in every kernel.
+`splash.metallib` (`--match` for others) and lists those that differ. It is a
+diagnostic, not a check a release must pass: a kernel whose code differs says
+where to look and what to measure, since its code can change, as when it
+comes to share a body with another kernel, while its outputs and speed stay
+as they were; a release is judged by its outputs, within the tests'
+tolerances, and by its speed. The helpers a kernel's module defines are
+compared in the order they appear there, not by name: C++ names them for
+their template values, which a kernel template that gains a value renames
+without changing their code. So are its classes' names in the alias metadata,
+which the same change renames, and the names of its structs, classes and
+unions: C++ numbers the lambdas' anonymous classes across the source file,
+and the library's linker gives each type layout the name of the first
+module's type of that layout, so a struct of an existing layout added
+anywhere renames it in every kernel, and numbers the types of one name across
+the library (`%union.anon.N`, `%"class.metal::cooperative_tensor.N"`), so a
+change anywhere renumbers them in kernels it did not touch.
 
 Two pairs of constants in `runtime/engine/Protocol.hpp` and `server/protocol.py`
 version what the server and the engine exchange. When the native wire layout
@@ -271,10 +322,15 @@ partial-prefix request and the cold prefills of short prompts, three samples
 each, in
 `build/release/<owner>--<repo>[--VARIANT]/backend-benchmark.json`;
 `make benchmark-backend MODEL=...` adds the 2K to 128K contexts the memory
-plan holds. The second compares this build with a retained checkout's in ABBA
+plan holds; `backend-benchmark --context-lengths` sets those contexts, and
+`--short-idle SECONDS` leaves the engine idle before each short prompt, so that
+its first tokens are those of a next turn after that pause. The second
+compares this build with a retained checkout's in ABBA
 order, as the release check does ([Release check](#release-check)), and writes
-`backend-regression.json` there. Neither is a comparison with another engine
-or a test of agent task quality.
+`backend-regression.json` there. Each round must report every requested sample
+exactly once per decode width, partial request, short prompt size and
+transcript, even with `EXPECT_OUTPUT_CHANGE=1`. Neither command compares
+engines or tests agent task quality.
 
 A change of arithmetic that moves outputs (`EXPECT_OUTPUT_CHANGE=1`) is
 measured by its next-token distributions instead. The benchmark's `logits`
@@ -299,6 +355,9 @@ prefilled four at a time.
 
 A change of the weight images' layout (`EXPECT_IMAGE_CHANGE=1`) makes
 `backend_regression` report the images it changed instead of failing on them.
+Both builds must still report at least one image, each with a distinct
+component name, a positive byte count and a valid SHA-256 digest.
+
 `decode-profile --dispatch-list FILE` writes the profiled B1 cycles'
 dispatches in order with their GPU time. Its `--verify-rows all` verifies
 every row of a draft's block a lane, as `backend-benchmark` does, so two
@@ -314,21 +373,115 @@ writes the installed model's teacher-forced next-token logits over windows of
 a file of uint32 token ids (`dev/benchmarks/teacher_logits.mm`): for each
 window, the fp32 logits of the prefill's final position and of ROWS decode
 positions after it, each computed by a verify row forced to the true next
-token, in `OUTPUT-END.f32`, and prints how well they predict the true ids. It
-also takes `--kv-format`, `--state-format`, `--activations`,
+token, in `OUTPUT-END.f32`, and prints how well they predict the true ids. To
+compare windows with the same END, run them separately with different OUTPUT
+prefixes. The tool also takes `--kv-format`, `--state-format`, `--activations`, `--weights`,
 `--expert-memory` and `--ple-memory`, and, with `--captures yes`, writes the
-output rows of the target layers the model's draft reads (its
-`target_layer_ids`) at the positions a window's prefill computed, in one
-command, to `OUTPUT-END.captures.f32` (fp32, a row per position of each
-layer's hidden values in the draft's layer order), which a reference's
-residuals after those layers compare with (`dev/tools/flint_reference.py`
-writes Flint's, `residuals.npy`): a draft of the layers to compare, such as a
-test draft whose `fc` reads them, makes them its captures.
+rows of the target layers the model's draft reads (its `target_layer_ids`: each
+layer's output rows, or, for Inkling 2, the rows passed into each application
+and at id 48 the final norm's, [Drafts](models.md#drafts)) at the positions a
+window's prefill computed, in one command, to `OUTPUT-END.captures.f32` (fp32,
+a row per position of each layer's hidden values in the draft's layer order),
+which a reference's residuals after those layers compare with, or Inkling 2's
+after the application before each id
+(`dev/tools/flint_reference.py` writes Flint's and
+`dev/tools/inkling2_reference.py` Inkling 2's, `residuals.npy`): a draft of
+the layers to compare, such as a test draft whose `fc` reads them, makes them
+its captures. With `--draft yes` it writes the draft's lattice of each
+window's first decode cycle to `OUTPUT-END.draft.json`: the cycle's anchor
+(the first forced id) and its position, each of the seven proposal
+positions' sixteen candidates and their unary scores (the draft's logits of
+them, finished as the target's head but for its softcap), the edges to them
+from each candidate of the position before (from the anchor for the first),
+and the first position's probabilities after the anchor, softcapped where
+the draft takes the head's softcap (`RuntimeInstrumentation::
+lastDraftLattice`), which a reference forward of the draft fed the same
+captured rows and ids compares with. `--captured-rows FILE` has the draft
+read FILE's rows (laid out as `--captures yes` writes them, each value a
+bf16) in place of those the target captured at those positions
+(`RuntimeInstrumentation::replaceCapturedRows`), so that the draft and a
+reference's read the same rows.
+
+`python -m dev.tools.draft_golden METALLIB MODEL_ROOT GOLDEN_DIR WORK_DIR`
+grades the installed model's draft against a reference's golden vectors,
+opt-in like `test-real` as it needs the model and the vectors: for each
+golden block, `teacher-logits` runs the block's anchor after the golden
+captured rows (`--captured-rows`, bf16 activations and KV), and the draft's
+candidates, unary scores, softcapped selector scores and greedy proposals
+are held to the golden set's tolerances, by default its `af4g64` outputs,
+the draft as Splash quantizes its projections (the README of the
+Inkling-2-Mini oracle's golden vectors states the layout and the rules). On
+an M5 Pro, the Inkling-2-Mini draft's preview revision (499fbb70) passes all
+33 blocks of the oracle's five prompts: unary scores within 0.84 of the
+reference's (tolerance 1.5), softcapped scores within 0.43 (1.0), and its 168
+graded proposals equal.
 
 `benchmark-backend` lists the contexts the memory plan cannot hold in its
 report. Its cache checks reuse each context's cached prefix, so they need that
 memory free: when other programs leave too little, the engine evicts cached
 prefixes and the checks fail, naming what each lookup found.
+
+## Speed against other engines
+
+`dev/benchmarks/speed.py` times any server that streams an OpenAI-compatible
+`/v1/chat/completions`, from the client's side, so Splash and other engines
+serving the same model file on one Mac are measured the same way. It needs
+Python 3.9 or later and no packages; to run it without a checkout, copy it
+with `dev/benchmarks/speed_prompts.json`. With a server running:
+
+```sh
+python3 dev/benchmarks/speed.py --engine splash http://127.0.0.1:8000/v1 --out splash.json
+```
+
+It takes the first model `/v1/models` lists (give another after the URL),
+sends two short warm-up requests, then measures two cases:
+
+- `short`: the 16 coding prompts the Splash 1.0 launch measured decode with
+  (HumanEvalPack prompts, the first 16 single-turn ones of SPEED-Bench's
+  qualitative coding category that it publishes whole), one at a time, each
+  to at most 1,024 tokens; `--concurrency 1,4`
+  also sends them four at a time;
+- `long`: a prompt of about 32K tokens (`--long-tokens`) built from the same
+  prompts, three times, each behind a new random tag so that no cache holds
+  it, and each followed by the same request again (`long replay`), which a
+  prefix cache answers.
+
+Requests are greedy with thinking off
+(`chat_template_kwargs.enable_thinking`) unless `--temperature`, `--top-p` or
+`--thinking on|server` say otherwise; `--extra-body` adds fields to every
+request. The table gives each case's median TTFT; prefill tok/s, the cold
+long prompt's tokens the server did not report cached over TTFT; decode
+tok/s, the completion tokens after the first over the time from the first
+streamed token to the last, as the mean and standard error over requests;
+and, for concurrent runs, aggregate tok/s, all their completion tokens over
+the run's wall time. Token counts are the server's usage
+(`stream_options.include_usage`); a server that sends none is counted by its
+streamed chunks, marked `~`. The `--out` JSON holds every request. A decode
+rate follows the text each answer takes, so read a difference smaller than
+about two standard errors as noise. Each concurrency and pass sends the
+short prompts behind a tag of its own, so that none reads what an earlier one
+left in the server's prefix cache; a second run against the same server finds
+them there, which `--nonce SEED` avoids by starting each tag with SEED, the
+same text for every engine given the same SEED.
+
+To compare engines, run them on one Mac, plugged in and otherwise idle, one
+engine loaded at a time, on the same model file with the same options: serve
+one, run the script, stop the server, serve the next. Then print the runs as
+one table, which notes runs whose Mac, settings or prompts differ:
+
+```sh
+python3 dev/benchmarks/speed.py --report splash.json llama.json
+```
+
+Give each engine a label and its own base URL, and after them its model's
+name where its `/v1/models` lists more than one (the script takes the
+first), such as `--engine llama.cpp http://127.0.0.1:8080/v1` for
+`llama-server -m MODEL.gguf --jinja --port 8080`. LM Studio serves on port
+1234 and Ollama on 11434 by default, oMLX on 8000 like Splash. An engine
+serves at most its parallel slots at once and queues the rest (llama-server's
+`-np`). The script names an engine that streamed reasoning with thinking off:
+it takes another switch, such as Ollama's
+`--extra-body '{"reasoning_effort": "none"}'`.
 
 ## Serving benchmark
 
@@ -362,11 +515,10 @@ stops.
 reuse; run them with the cache options to measure, such as
 `--server-args '--persistent-cache --cache-dir DIR'`, and a `--max-memory`
 under which the cache gives states up, or its reclaims write nothing. A
-restore point is copied 10 s after its publication unless its conversation
-went on from it first, so `--gap` decides which writes a run measures: at
-`agent`'s default most points are gone on from in time and the states written
-are the reclaims', and at a gap past the delay, such as 15, every point is
-copied, as at `edit`'s. Each
+persistent cache copies a restore point every 2,048 tokens of a
+conversation whatever the gap between turns; a temporary cache copies one 10 s
+after its publication unless its conversation went on from it first, so there
+`--gap` decides which writes a run measures. Each
 request records its time to first token, to its first output of any kind (a
 turn may answer with reasoning and a tool call alone), and the server's count
 of its prompt: its tokens, those the cache held (`cached`), those whose KV it
@@ -385,9 +537,7 @@ per 1,000 prompt tokens, by cause as far as the counters tell: KV pages
 demoted by reclaims, copied ahead for restore points and written through by
 `spill` requests, each at the plan's page size, and the rest, the states,
 which no counter splits between the reclaims that wrote them and the restore
-points' copies (a model with sliding-window layers writes its Slim pages
-shorter than that, so its KV is overstated and its states understated, which
-the readouts say); the share of the prompts' tokens the cache held; and each
+points' copies; the share of the prompts' tokens the cache held; and each
 kind of turn's median and longest time to first token (`first` and `loop` in
 `agent`). The tool results and user messages are slices of the client
 interpreter's standard library sources, the same for every tree, whose digest
@@ -430,15 +580,31 @@ directory.
 - `compare A1 B1 B2 A2`, each run as `RESULTS/LABEL`, compares two builds on
   four runs in ABBA order on one Mac: each run must pass its own check on a
   quiet machine, the two A runs and the two B runs must each be one build,
-  and every per-request metric the four share (churn's TTFT, completion latency and
+  and every measured metric (churn's TTFT, completion latency and
   decode milliseconds per token, ttft's TTFT per concurrency, serve1's TTFT
   and decode per size, warm's prompt time per depth, agent's and edit's TTFT
   per kind of turn) must pass the release check's speed rule
   (`dev/benchmarks/abba.py`).
 
+Use four distinct run labels or directories with the same machine, model
+revision, draft, server arguments and client settings. Each run may use
+its own empty `--cache-dir`. Keep the same `--trial` for warm runs and
+the same `--order` for churn. The comparison checks the recorded workload,
+including the prompt or source digest where available. Fixed workloads
+must cover the same cases and sample counts in each run. Churn runs for a
+fixed time, so a faster server may complete more requests. A metric missing
+from one round invalidates the comparison.
+
+For `churn` and `serve1`, each completed request must report a nonnegative
+integer `completion_tokens` count or the run is invalid. Only counts of zero
+or one allow the comparison to omit that request's decode time.
+
 A run measured nothing and is to be repeated when it did not end with `DONE`
-for a reason other than the server's, served a build other than `--build`,
-or, with `--streamed`, did not start with its routed experts streamed. Only a
+for a reason other than the server's; served a build other than `--build`;
+with `--streamed`, did not start with its routed experts streamed; as a
+`churn` or `serve1` run, lacks an output token count as above; or, as an
+`agent` or `edit` run, made no request or has an answer that lacks its prompt
+length or a cached token count of at most that length. Only a
 timed comparison needs a quiet machine: `compare` also fails a run that saw a
 `serious` or `critical` thermal sample, found the GPU still busy after its wait
 for idle (`--gpu-idle-percent`), on the M5 Pro was touched within a 10 s
@@ -451,13 +617,15 @@ these do not excuse, notes them.
 | --- | --- |
 | G4 | the client gaps between token events (chunks less than half the shortest decode command apart are one event's; an unanswered request counts its open gap, up to when the client stopped waiting): the largest at most 10 s, the p99 at most 5 s; every gap past 2.5 s is listed |
 | G8 | no engine restart, failed request (an HTTP error but `context_length_exceeded`, an error event in a stream the server had begun, a request of a failed TTFT round, or one `/status` counts in `requests.failed`), unanswered request, Metal failure or loop tick of 5 s or more, no exit, late start or failed request that ended the run, and every server stopped by SIGINT alone with exit 0, the engine it started gone within SIGINT's grace too |
-| G9 | the memory accounts sum to `charged_bytes` in every sample, no claim waits 30 s, nothing is owed at the end |
+| G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed at the end; the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
+| Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent` or the build phase of `edit`) must reuse at least 90% of the previous prompt. Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |
 | Store | a regrown expert unit taken back within 60 s of its regrow is counted; a second such take back within 60 s of the one before is an oscillation and fails |
 | Churn | the run lasted its load window (`--minutes`) and every client completed a request |
 | First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send, 24,576 rows of later arrivals (three prefill commands of at most 8,192 rows, the most that may pass over it in a row) and its own prompt, each less its cached tokens; a starvation guard, not a speed check |
 
-G8 applies to every scenario, the others to churn runs, and the check of an
-`agent` or `edit` run notes what it measured. The check also counts
+G8 applies to every scenario, the conversation gate to `agent` and `edit`
+runs, the others to churn runs, and the check of an `agent` or `edit` run
+notes what it measured. The check also counts
 the client gaps past the decode gap target of 500 ms by cause, each taking the
 first of these that the `/status` samples from 2 s before it to 2 s after it
 show: a claim waiting for memory, the experts' size changing, a compaction, a

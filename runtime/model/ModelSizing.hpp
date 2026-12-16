@@ -25,6 +25,14 @@ struct StreamableWeights final {
   // (ExpertStore::minimumBytes); zero for a dense FFN.
   uint64_t expertBytes = 0;
   uint64_t expertMinimumBytes = 0;
+  // The smallest store of uniform slots (ExpertStoreOptions::uniformSlots),
+  // which the plan takes where expertMinimumBytes does not fit: less where
+  // the streamed experts have several layouts.
+  uint64_t expertUniformMinimumBytes = 0;
+  // The smallest store of a size per layout, or of uniform slots.
+  [[nodiscard]] uint64_t expertMinimumFor(bool uniformSlots) const noexcept {
+    return uniformSlots ? expertUniformMinimumBytes : expertMinimumBytes;
+  }
   // The table a GGUF target holds (Qwen3.8-Flash-Next's PLE n-gram table):
   // what its image takes where it loads, the smallest row cache that
   // streams it, which holds one row beside its working memory
@@ -47,7 +55,7 @@ struct StreamableWeights final {
 // The model's weights in `root`, planned from its files' metadata as its
 // loaders plan them, without loading them, with the parts `streams` lets
 // stream as parts of their own: one it does not is among the images that
-// load.
+// load. Its 16-bit projections take the planes streams.weights gives them.
 [[nodiscard]] StreamableWeights streamableWeights(const std::filesystem::path &root,
                                                   const ModelDescriptor &descriptor, gguf::PlanOptions streams);
 

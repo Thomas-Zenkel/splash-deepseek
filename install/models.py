@@ -72,11 +72,20 @@ ENTRY_STAGING = ".loading-"
 class ModelError(RuntimeError):
     """A refusal or failure the installers report without a traceback;
     `kind` classes a Hub or network failure for the app
-    (hub.failure_kind), None for any other."""
+    (hub.failure_kind), or a disk without room ("disk"), None for any other;
+    `details` are the numbers the app words that class by, which the error
+    event carries beside it."""
 
-    def __init__(self, message, kind=None):
+    def __init__(self, message, kind=None, details=None):
         super().__init__(message)
         self.kind = kind
+        self.details = details or {}
+
+
+class EngineRefusal(ModelError):
+    """The engine's refusal of the files or configuration a check gave it
+    (run_engine), which it refuses again, not a failure to run the check:
+    one it does not know, an I/O error, a crash."""
 
 
 class VisionError(ModelError):
@@ -104,8 +113,8 @@ def run_engine(arguments, check):
     check names. A ModelError names an engine that cannot run, or that
     refuses the command line as one built before the check does, and what
     replaces it; else it gives the engine's refusal, its error: line without
-    that prefix, or the whole report of an engine that ended before main()
-    (dyld on an older macOS)."""
+    that prefix (an EngineRefusal, but for an I/O failure), or the whole
+    report of an engine that ended before main() (dyld on an older macOS)."""
     engine = paths.BINARY
     replace = "reinstall Splash" if paths.PACKAGED else "rebuild it with make"
     try:
@@ -125,6 +134,8 @@ def run_engine(arguments, check):
             for line in report.splitlines()
             if line.startswith("error: ")
         ]
+        if result.returncode in (os.EX_DATAERR, os.EX_SOFTWARE) and refusals:
+            raise EngineRefusal(refusals[-1])
         raise ModelError(
             refusals[-1]
             if result.returncode > 0 and refusals
@@ -205,11 +216,15 @@ def sha256(path: Path) -> str:
 
 
 def read_json(path: Path):
+    """The JSON object at path; a ModelError where it cannot be read, as
+    where Python's JSON reader refuses it past its own bounds: an integer of
+    more digits than it converts (ValueError), or arrays nested deeper than
+    it recurses (RecursionError)."""
     try:
         if path.stat().st_size > MAX_JSON_BYTES:
             raise ModelError(f"JSON metadata is too large: {path}")
         value = json.loads(path.read_text())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ModelError(f"could not read {path}: {error}") from error
     if not isinstance(value, dict):
         raise ModelError(f"expected a JSON object in {path}")
@@ -224,32 +239,46 @@ def json_bytes(value) -> bytes:
 
 
 def selection_link(
-    models: Path, model_id: str, *, revision=None, language_only=False, draft_model=None
+    models: Path,
+    model_id: str,
+    *,
+    revision=None,
+    language_only=False,
+    draft_model=None,
+    draft_revision=None,
 ) -> Path:
     """The selection link of model_id with these source options:
     OWNER/REPO[:VARIANT] under models for the model alone, else
-    .selections/<hash of the selection>."""
+    .selections/<hash of the selection>. A draft revision joins the hash only
+    where one is given, so that every selection made before the option keeps
+    its link."""
     repo_id, variant = split_model_id(model_id)
-    if revision or language_only or draft_model:
-        return _hashed_link(models, [model_id, revision, language_only, draft_model])
+    if revision or language_only or draft_model or draft_revision:
+        options = [model_id, revision, language_only, draft_model]
+        return _hashed_link(
+            models, options + ([draft_revision] if draft_revision else [])
+        )
     if variant is None:
         return models / repo_id
     return models / f"{repo_id}{serve_options.VARIANT_SEPARATOR}{variant}"
 
 
-def local_selection_link(models: Path, target, draft, mmproj, language_only) -> Path:
+def local_selection_link(
+    models: Path, target, draft, mmproj, language_only, lora=None
+) -> Path:
     """The selection link of a model prepared from local files (local.py):
     .selections/<hash of its paths and options>, apart from every Hub
-    selection's, whose hashed form is a list."""
-    return _hashed_link(
-        models,
-        {
-            "target": str(target),
-            "draft": draft and str(draft),
-            "mmproj": mmproj and str(mmproj),
-            "language_only": language_only,
-        },
-    )
+    selection's, whose hashed form is a list. A selection without a LoRA
+    adapter hashes as it did before selections had one."""
+    selection = {
+        "target": str(target),
+        "draft": draft and str(draft),
+        "mmproj": mmproj and str(mmproj),
+        "language_only": language_only,
+    }
+    if lora:
+        selection["lora"] = str(lora)
+    return _hashed_link(models, selection)
 
 
 def _hashed_link(models: Path, selection) -> Path:
@@ -273,12 +302,22 @@ class Selection:
     revision: str | None
     language_only: bool
     draft_model: str | None
+    # The draft repository's branch, tag or commit, as revision is the
+    # target's; None follows its default branch.
+    draft_revision: str | None
     models_root: Path
     link: Path
 
     @classmethod
     def of(
-        cls, models_root, model, *, revision=None, language_only=False, draft_model=None
+        cls,
+        models_root,
+        model,
+        *,
+        revision=None,
+        language_only=False,
+        draft_model=None,
+        draft_revision=None,
     ):
         repo_id, variant = split_model_id(model)
         models_root = Path(models_root).resolve()
@@ -288,6 +327,7 @@ class Selection:
             revision=revision,
             language_only=language_only,
             draft_model=draft_model,
+            draft_revision=draft_revision,
         )
         return cls(
             model,
@@ -296,6 +336,7 @@ class Selection:
             revision,
             language_only,
             draft_model,
+            draft_revision,
             models_root,
             link,
         )
@@ -371,14 +412,42 @@ def link_selection(link: Path, target: Path):
         stage.rmdir()
 
 
+class Stopped(KeyboardInterrupt):
+    """A stop signal, raised where it arrives, as Ctrl+C is, so that the
+    folders an installer holds in `with` blocks are removed as it unwinds:
+    an install SIGTERM ended left 11 MB in $TMPDIR."""
+
+    def __init__(self, number):
+        super().__init__(number)
+        self.number = number
+
+
+def raise_stopped(number, _frame):
+    """The stop signals' handler (take_stop_signals). One stop ends the
+    program; another, as one after a Ctrl+C the terminal sent to the launcher
+    and its installer alike, must not cut short the unwinding it began."""
+    for each in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(each, signal.SIG_IGN)
+    raise Stopped(number)
+
+
+def take_stop_signals():
+    """Raise Stopped for SIGINT and SIGTERM from here on, both unblocked: the
+    launcher starts an installer with them blocked, so that one sent while
+    it starts is not lost; it arrives here. The launcher takes them so too."""
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, raise_stopped)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM))
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Install Splash runtime weights")
     parser.add_argument("--models", type=Path, default=MODELS)
     parser.add_argument(
         "--model",
-        required=True,
         type=serve_options.parse_model_id,
-        help="Hugging Face repository ID (owner/repo[:variant])",
+        help="Hugging Face repository ID (owner/repo[:variant]); prepare "
+        "--loop-adapter alone takes none",
     )
     parser.add_argument("--revision", help="optional upstream branch, tag or commit")
     parser.add_argument(
@@ -389,15 +458,33 @@ def parse_args(argv=None):
         "family without a released draft does)",
     )
     parser.add_argument(
+        "--draft-revision", help="optional draft repository branch, tag or commit"
+    )
+    parser.add_argument(
         "--language-only",
         action="store_true",
         help="skip vision preparation and loading",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("prepare").add_argument(
+    component = commands.add_parser(
+        "component", help="fetch a PEFT LoRA or DFlash2 draft into the Hub cache"
+    )
+    component.add_argument("--kind", required=True, choices=("lora", "draft"))
+    component.add_argument("--repo", required=True, metavar="OWNER/REPO[:LORA_FOLDER]")
+    prepare = commands.add_parser("prepare")
+    prepare.add_argument(
         "--json-progress",
         action="store_true",
         help="also report download progress as JSON lines on stdout",
+    )
+    prepare.add_argument(
+        "--loop-adapter",
+        type=serve_options.parse_loop_adapter,
+        metavar="FOLDER",
+        help="also fetch this loop adapter, a Hub repository's folder as "
+        "OWNER/REPO:FOLDER, into the Hub cache, for starts without the Hub "
+        "(--offline) to serve; one the cache holds is taken as it is, without "
+        "the Hub, and a local folder as it is",
     )
     commands.add_parser("verify").add_argument("--full", action="store_true")
     commands.add_parser("link", help="print the selection link")
@@ -405,18 +492,57 @@ def parse_args(argv=None):
         "remove",
         help="remove the model's installations and the Hub cache files no other uses",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command == "component":
+        if args.model is not None:
+            parser.error("component takes --repo, not --model")
+    elif args.model is None and getattr(args, "loop_adapter", None) is None:
+        parser.error("the following arguments are required: --model")
+    if args.model is None:
+        # A component or loop adapter alone takes no target options.
+        given = [
+            option
+            for option, value in (
+                ("--revision", args.revision),
+                ("--draft-model", args.draft_model),
+                ("--draft-revision", args.draft_revision),
+                ("--language-only", args.language_only),
+            )
+            if value
+        ]
+        if given:
+            need = "needs" if len(given) == 1 else "need"
+            parser.error(f"{' and '.join(given)} {need} --model")
+    if args.draft_revision is not None and local_draft(args.draft_model):
+        parser.error(DRAFT_REVISION_OF_A_DIRECTORY)
+    return args
+
+
+# A local draft directory is files, not a repository with revisions.
+DRAFT_REVISION_OF_A_DIRECTORY = (
+    "--draft-revision cannot be used with a local --draft-model directory"
+)
+
+
+def local_draft(draft_model) -> bool:
+    """Whether --draft-model names a local directory (parse_draft_model makes
+    one absolute), not a Hub repository."""
+    return draft_model is not None and Path(draft_model).is_absolute()
 
 
 def main(argv=None):
     args = parse_args(argv)
-    selection = Selection.of(
-        args.models,
-        args.model,
-        revision=args.revision,
-        language_only=args.language_only,
-        draft_model=args.draft_model,
-    )
+    # None for component or prepare --loop-adapter alone.
+    selection = None
+    if args.model is not None:
+        selection = Selection.of(
+            args.models,
+            args.model,
+            revision=args.revision,
+            language_only=args.language_only,
+            draft_model=args.draft_model,
+            draft_revision=args.draft_revision,
+        )
     if args.command == "link":
         print(selection.link)
         return 0
@@ -424,14 +550,31 @@ def main(argv=None):
     from . import assembly, hub, upstream
 
     try:
-        # The launcher starts this with the stop signals blocked, so that one
-        # sent while it starts is not lost; it arrives here.
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM))
-        if args.command == "prepare":
+        take_stop_signals()
+        if args.command == "component":
+            from . import components
+
+            hub.report_json_progress()
+            path = components.fetch(args.kind, args.repo, args.models)
+            print(
+                json.dumps(
+                    {
+                        "event": "component",
+                        "kind": args.kind,
+                        "repo": args.repo,
+                        "path": str(path),
+                    }
+                ),
+                flush=True,
+            )
+        elif args.command == "prepare":
             if args.json_progress:
                 hub.report_json_progress()
-            outcome = upstream.prepare(selection)
-            if args.json_progress:
+            if selection is not None:
+                outcome = upstream.prepare(selection)
+            if args.loop_adapter is not None:
+                hub.loop_adapter_folder(args.loop_adapter, cached=True)
+            if args.json_progress and selection is not None:
                 # What it did, last, which the app words.
                 print(json.dumps({"event": "prepared", "outcome": outcome}), flush=True)
         elif args.command == "remove":
@@ -453,18 +596,28 @@ def main(argv=None):
                 f"({'full' if args.full else 'quick'})."
             )
     except (ModelError, OSError) as error:
-        if args.command in ("prepare", "remove"):
+        if args.command in ("prepare", "remove", "component"):
             # The app and the launcher word the failure by it, beside any
             # progress and messages.
-            kind = error.kind if isinstance(error, ModelError) else None
+            # An OSError of the installer's own, as a disk that fills while
+            # the model is put together, by the kind a download's has.
+            kind, details = (
+                (error.kind, error.details)
+                if isinstance(error, ModelError)
+                else (hub.failure_kind(error), {})
+            )
             print(
-                json.dumps({"event": "error", "kind": kind, "message": str(error)}),
+                json.dumps(
+                    {"event": "error", "kind": kind, **details, "message": str(error)}
+                ),
                 flush=True,
             )
         print(f"error: {error}", file=sys.stderr)
         return 1
-    except KeyboardInterrupt:
-        return 130
+    except Stopped as stop:
+        # The status a shell gives a program the signal ends: 130 for
+        # SIGINT, 143 for SIGTERM.
+        return 128 + stop.number
     return 0
 
 
@@ -476,7 +629,7 @@ if __name__ == "__main__":
 
     installer = importlib.import_module("install.models")
     status = installer.main()
-    if status == 130:
+    if status in (128 + signal.SIGINT, 128 + signal.SIGTERM):
         # Interrupted, a download goes on in huggingface_hub's threads, which
         # the interpreter would wait for at exit (hub._interruptible): end
         # the process at once, its output written.

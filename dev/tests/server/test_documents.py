@@ -1,3 +1,4 @@
+import base64
 import io
 import math
 import time
@@ -135,6 +136,30 @@ class DocumentTests(unittest.TestCase):
                     budget=documents.DocumentBudget(deadline=math.inf),
                 )
 
+    def test_pdf_data_decodes_wrapped_unpadded_and_url_safe(self):
+        # As an image's data does (images.decode_base64): wrapped at 76
+        # columns as `base64` on Linux writes it, unpadded or URL-safe, the
+        # same document, and bounded before it is decoded as one of its size.
+        payload = pdf_bytes()
+        budget = documents.DocumentBudget(deadline=math.inf)
+        plain = documents.pdf_content(base64.b64encode(payload).decode(), budget=budget)
+        encoded = base64.b64encode(payload).decode()
+        wrapped = "".join(
+            encoded[i : i + 76] + "\r\n" for i in range(0, len(encoded), 76)
+        )
+        for variant in (
+            wrapped,
+            encoded.rstrip("="),
+            base64.urlsafe_b64encode(payload).decode(),
+        ):
+            with self.subTest(variant=variant[-8:]):
+                self.assertEqual(documents.pdf_content(variant, budget=budget), plain)
+        self.assertEqual(len(wrapped), images.base64_limit(len(payload)))
+        with mock.patch.object(documents, "MAX_PDF_BYTES", len(payload)):
+            self.assertEqual(documents.checked_file({"file_data": wrapped}), wrapped)
+            with self.assertRaisesRegex(APIError, "exceeds the size limit"):
+                documents.checked_file({"file_data": wrapped + "A"})
+
     def test_document_bounds_fail_before_processing_more_content(self):
         import pypdfium2 as pdfium
 
@@ -179,15 +204,24 @@ class DocumentTests(unittest.TestCase):
         self.assertTrue(results[1][1]["image_url"]["url"].startswith("data:image/png"))
         self.assertIn("ALPHA 42", render_pdf()[0]["text"])
 
-    def test_small_pdf_uses_native_page_limit_instead_of_twenty_pages(self):
+    def test_a_request_renders_64_pdf_pages_of_the_images_it_carries(self):
+        # A request's PDFs render 64 pages together, past twenty and short of
+        # the images a request carries: the 65th is refused before rendering.
+        import pypdfium2 as pdfium
+
         from server.protocol import MAX_IMAGE_SPANS
 
-        self.assertEqual(documents.MAX_PAGES, MAX_IMAGE_SPANS)
-        for pages in (21, documents.MAX_PAGES):
+        self.assertEqual(documents.MAX_PAGES, 64)
+        self.assertLess(documents.MAX_PAGES, MAX_IMAGE_SPANS)
+        for pages in (21, 64):
             with self.subTest(pages=pages):
                 parts = render_pdf(pdf_bytes(pages=pages, width=64, height=64))
                 self.assertEqual(len(parts), pages * 2)
                 self.assertIn(f"PDF page {pages}:", parts[-2]["text"])
+        with mock.patch.object(pdfium.PdfPage, "render") as render:
+            with self.assertRaisesRegex(APIError, "pages"):
+                render_pdf(pdf_bytes(pages=65, width=64, height=64))
+            render.assert_not_called()
 
     def test_source_larger_than_ten_mib_within_conversion_budget(self):
         payload = pdf_bytes(padding_bytes=11 * 1024 * 1024)

@@ -11,7 +11,7 @@ TEST_METALFLAGS := $(filter-out -O3,$(PROD_METALFLAGS))
 # (PRODUCTION_FLAG_TOOLS).
 NATIVE_CONFIG_DIGEST := $(shell printf '%s\0' $(CONFIG_DIGEST) \
 	"$$(shasum -a 256 dev/native.mk)" | shasum -a 256 | cut -c1-16)
-# Test kernels build with METAL and METALLIB, and three with PROD_METALFLAGS
+# Test kernels build with METAL and METALLIB, and six with PROD_METALFLAGS
 # (above), so the production Metal configuration is part of theirs.
 TEST_CONFIG_DIGEST := $(shell printf '%s\0' $(NATIVE_CONFIG_DIGEST) \
 	$(METAL_CONFIG_DIGEST) $(call shell-quote,$(ENGINE_TEST_CXXFLAGS)) \
@@ -76,6 +76,7 @@ TEST_ENGINE_SIM_ASAN := $(ENGINE_SANITIZER_BUILD)/engine-sim-asan-ubsan
 TEST_ENGINE_SIM_TSAN := $(ENGINE_SANITIZER_BUILD)/engine-sim-tsan
 TEST_ANE_FFN_CALIBRATION_ASAN := $(ENGINE_SANITIZER_BUILD)/ane-ffn-calibration-asan-ubsan
 TEST_ANE_FFN_CALIBRATION_TSAN := $(ENGINE_SANITIZER_BUILD)/ane-ffn-calibration-tsan
+TEST_ANE_FFN_BREAKER_ASAN := $(ENGINE_SANITIZER_BUILD)/ane-ffn-breaker-asan-ubsan
 TEST_SPARSE_ROW_STORE_ASAN := $(ENGINE_SANITIZER_BUILD)/sparse-row-store-asan-ubsan
 TEST_SPARSE_ROW_STORE_TSAN := $(ENGINE_SANITIZER_BUILD)/sparse-row-store-tsan
 TEST_SSD_READERS_ASAN := $(ENGINE_SANITIZER_BUILD)/ssd-readers-asan-ubsan
@@ -100,8 +101,14 @@ TEST_WEIGHT_SOURCE := $(ENGINE_TEST_BUILD)/weight-source
 TEST_LEGACY_WEIGHT_CACHE := $(ENGINE_TEST_BUILD)/legacy-weight-cache
 TEST_GGUF_FILE := $(ENGINE_TEST_BUILD)/gguf-file
 TEST_GGUF_PROJECTION := $(ENGINE_TEST_BUILD)/gguf-projection
+TEST_TRELLIS := $(ENGINE_TEST_BUILD)/trellis
+TEST_TRELLIS_LINEAR := $(ENGINE_TEST_BUILD)/trellis-linear
+TEST_TRELLIS_MOE := $(ENGINE_TEST_BUILD)/trellis-moe
+TEST_LORA_PROJECTION := $(ENGINE_TEST_BUILD)/lora-projection
+TEST_LORA_PEFT := $(ENGINE_TEST_BUILD)/lora-peft
 TEST_ANE_FFN := $(ENGINE_TEST_BUILD)/ane-ffn
 TEST_ANE_FFN_CALIBRATION := $(ENGINE_TEST_BUILD)/ane-ffn-calibration
+TEST_ANE_FFN_BREAKER := $(ENGINE_TEST_BUILD)/ane-ffn-breaker
 TEST_ANE_FFN_STARTUP := $(ENGINE_TEST_BUILD)/ane-ffn-startup
 TEST_ANE_PROGRAM_FAULTS := $(ENGINE_TEST_BUILD)/ane-program-faults
 TEST_GGUF_DEQUANT := $(ENGINE_TEST_BUILD)/gguf-dequant
@@ -109,12 +116,15 @@ TEST_GGUF_ROTATION := $(ENGINE_TEST_BUILD)/gguf-rotation
 TEST_GGUF_MOE := $(ENGINE_TEST_BUILD)/gguf-moe
 TEST_GGUF_MOE_E512 := $(ENGINE_TEST_BUILD)/gguf-moe-e512
 TEST_GGUF_MOE_SIGMOID := $(ENGINE_TEST_BUILD)/gguf-moe-sigmoid
+TEST_GGUF_MOE_BIASED := $(ENGINE_TEST_BUILD)/gguf-moe-biased
 TEST_GGUF_MOE_DEEPSEEK := $(ENGINE_TEST_BUILD)/gguf-moe-deepseek
 TEST_EXPERT_STORE := $(ENGINE_TEST_BUILD)/expert-store
 TEST_KV_BLOCK_CACHE := $(ENGINE_TEST_BUILD)/kv-block-cache
 TEST_KV_HISTORY_STREAM := $(ENGINE_TEST_BUILD)/kv-history-stream
 TEST_QWEN4_KERNELS := $(ENGINE_TEST_BUILD)/qwen4-kernels
 TEST_DEEPSEEK41_KERNELS := $(ENGINE_TEST_BUILD)/deepseek41-kernels
+TEST_INKLING2_TARGET := $(ENGINE_TEST_BUILD)/inkling2-target
+TEST_CONVOLUTION_MIX_KERNELS := $(ENGINE_TEST_BUILD)/convolution-mix-kernels
 TEST_GGUF_REFERENCE := $(ENGINE_TEST_BUILD)/gguf-reference
 TEST_GGUF_PLANNER := $(ENGINE_TEST_BUILD)/gguf-planner
 TEST_GGUF_PREPARATION := $(ENGINE_TEST_BUILD)/gguf-preparation
@@ -169,6 +179,7 @@ TEST_DRAFT_VOCABULARY := $(ENGINE_TEST_BUILD)/draft-vocabulary
 TEST_COMMAND_LIMITS := $(ENGINE_TEST_BUILD)/command-limits
 TEST_ATTENTION_PLAN := $(ENGINE_TEST_BUILD)/paged-attention-plan
 TEST_ATTENTION_VARIANTS := $(ENGINE_TEST_BUILD)/attention-variants
+TEST_RELATIVE_ATTENTION := $(ENGINE_TEST_BUILD)/relative-attention
 TEST_ROPE_TABLES := $(ENGINE_TEST_BUILD)/rope-tables
 TEST_LINEAR_PLAN := $(ENGINE_TEST_BUILD)/linear-plan
 TEST_DFLASH_BATCH_CONTROL_TEST := $(ENGINE_TEST_BUILD)/dflash-batch-control
@@ -178,13 +189,22 @@ TEST_DRAFT_SELECTOR_TEST := $(ENGINE_TEST_BUILD)/draft-selector
 TEST_TARGET_SAMPLING_TEST := $(ENGINE_TEST_BUILD)/target-sampling
 TEST_TARGET_SAMPLING_WIDE_TEST := $(ENGINE_TEST_BUILD)/target-sampling-16
 TEST_VISION_METAL_TEST := $(ENGINE_TEST_BUILD)/vision-metal
-TEST_VISION_ATTENTION_TEST := $(ENGINE_TEST_BUILD)/vision-attention
+TEST_DENSE_ATTENTION_TEST := $(ENGINE_TEST_BUILD)/dense-attention
+TEST_DENSE_LINEAR_TEST := $(ENGINE_TEST_BUILD)/dense-linear
+TEST_INKLING_VISION_METAL_TEST := $(ENGINE_TEST_BUILD)/inkling-vision-metal
 TEST_BACKEND_BENCHMARK := $(ENGINE_TEST_BUILD)/backend-benchmark
+TEST_EXPERT_ROUTING := $(ENGINE_TEST_BUILD)/expert-routing
 TEST_DECODE_PROFILE := $(ENGINE_TEST_BUILD)/decode-profile
 TEST_TEACHER_LOGITS := $(ENGINE_TEST_BUILD)/teacher-logits
 TEST_ATTENTION_SWEEP := $(ENGINE_TEST_BUILD)/attention-sweep
+TEST_DRAFT_ATTENTION_SWEEP := $(ENGINE_TEST_BUILD)/draft-attention-sweep
+TEST_DRAFT_SELECTOR_SWEEP := $(ENGINE_TEST_BUILD)/draft-selector-sweep
+TEST_GRAPH_ENCODE_BENCHMARK := $(ENGINE_TEST_BUILD)/graph-encode-benchmark
 TEST_GGUF_PROJECTION_BENCHMARK := $(ENGINE_TEST_BUILD)/gguf-projection-benchmark
+TEST_VISION_TOWER_BENCHMARK := $(ENGINE_TEST_BUILD)/vision-tower-benchmark
+TEST_DENSE_LINEAR_BENCHMARK := $(ENGINE_TEST_BUILD)/dense-linear-benchmark
 TEST_GGUF_MOE_BENCHMARK := $(ENGINE_TEST_BUILD)/gguf-moe-benchmark
+TEST_MESSAGE_GATE_BENCHMARK := $(ENGINE_TEST_BUILD)/message-gate-benchmark
 TEST_MODEL_RUNTIME_ORACLE := $(ENGINE_TEST_BUILD)/model-runtime-oracle
 WEIGHT_DIGESTS := $(ENGINE_TEST_BUILD)/weight-digests
 DEEPSEEK41_FORWARD := $(ENGINE_TEST_BUILD)/deepseek41-forward
@@ -198,6 +218,16 @@ TEST_ATTENTION_STORE_AIR := $(ENGINE_TEST_BUILD)/attention-store-test.air
 # state codec's test checks beside the codec's own: in the production-and-test
 # library.
 TEST_STATE_CODEC_AIR := $(ENGINE_TEST_BUILD)/state-codec-test.air
+# The message gate's reference path (message_gate_test.metal), which
+# convolution-mix-kernels checks the fused gates against: in the
+# production-and-test library.
+TEST_MESSAGE_GATE_AIR := $(ENGINE_TEST_BUILD)/message-gate-test.air
+TEST_RMS_NORM_EPILOGUE_AIR := $(ENGINE_TEST_BUILD)/rms-norm-epilogue-test.air
+# The NVFP4 KV codec's steps one input a thread (kv_nvfp4_test.metal), which
+# paged-attention-plan checks against its fp64 reference: in the
+# production-and-test library.
+TEST_KV_NVFP4_AIR := $(ENGINE_TEST_BUILD)/kv-nvfp4-test.air
+TEST_MIX_CONV_PRECISION_AIR := $(ENGINE_TEST_BUILD)/mix-conv-precision-test.air
 TEST_Q8_LIB := $(ENGINE_TEST_BUILD)/q8-paged-kv.metallib
 # Both Q8 tests share the attention kernels, the sparse ones included, and the
 # path commit, beside the tests' store.
@@ -234,14 +264,14 @@ TEST_DISK_SPACE := $(ENGINE_TEST_BUILD)/disk-space
 TEST_PERSISTENT_CACHE := $(ENGINE_TEST_BUILD)/persistent-cache
 
 TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
-	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
+	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_EXPERT_ROUTING) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
 	$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_LEGACY_WEIGHT_CACHE) $(TEST_VISION_PREPARATION) $(TEST_SAFETENSORS_CHECKPOINT) $(TEST_WEIGHT_SOURCE) $(TEST_OPERATOR_WORKSPACE) \
 	$(TEST_MODEL_CONFIGURATION) $(TEST_FAMILY_VALUES) \
 	$(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
 	$(TEST_GGUF_FILE) \
 	$(TEST_GGUF_REFERENCE) $(TEST_GGUF_PLANNER) \
 	$(TEST_LINEAR_PLAN) \
-	$(TEST_ANE_FFN_CALIBRATION) \
+	$(TEST_ANE_FFN_CALIBRATION) $(TEST_ANE_FFN_BREAKER) \
 	$(TEST_ANE_FFN_STARTUP) \
 	$(TEST_EXECUTION_PLANS) \
 	$(TEST_KERNEL_SELECTION) \
@@ -277,6 +307,9 @@ TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READER
 
 TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_GGUF_PROJECTION) \
+	$(TEST_TRELLIS) $(TEST_TRELLIS_LINEAR) $(TEST_TRELLIS_MOE) \
+	$(TEST_LORA_PROJECTION) \
+	$(TEST_LORA_PEFT) \
 	$(TEST_ANE_FFN) \
 	$(TEST_ANE_PROGRAM_FAULTS) \
 	$(TEST_GGUF_DEQUANT) \
@@ -284,15 +317,20 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_GGUF_MOE) \
 	$(TEST_GGUF_MOE_E512) \
 	$(TEST_GGUF_MOE_SIGMOID) \
+	$(TEST_GGUF_MOE_BIASED) \
 	$(TEST_GGUF_MOE_DEEPSEEK) \
 	$(TEST_EXPERT_STORE) \
 	$(TEST_KV_BLOCK_CACHE) \
 	$(TEST_KV_HISTORY_STREAM) \
 	$(TEST_QWEN4_KERNELS) \
 	$(TEST_DEEPSEEK41_KERNELS) \
+	$(TEST_INKLING2_TARGET) \
+	$(TEST_CONVOLUTION_MIX_KERNELS) \
 	$(TEST_GGUF_PREPARATION) \
 	$(TEST_ATTENTION_PLAN) \
 	$(TEST_ATTENTION_VARIANTS) \
+	$(TEST_RELATIVE_ATTENTION) \
+	$(TEST_KERNEL_SELECTION) \
 	$(TEST_ROPE_TABLES) \
 	$(TEST_LINEAR_PLAN) \
 	$(TEST_RESOURCES_TEST) \
@@ -312,21 +350,33 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_TARGET_SAMPLING_TEST) \
 	$(TEST_TARGET_SAMPLING_WIDE_TEST) \
 	$(TEST_VISION_METAL_TEST) \
-	$(TEST_VISION_ATTENTION_TEST) \
+	$(TEST_DENSE_ATTENTION_TEST) \
+	$(TEST_DENSE_LINEAR_TEST) \
+	$(TEST_INKLING_VISION_METAL_TEST) \
 	$(TEST_METAL_BACKEND_TEST) \
 	$(TEST_HANDOFF_TEST) \
 	$(TEST_PRESSURE_SERVING) \
 	$(LIB) $(HOST_STEP_LIB) $(TEST_METAL_BACKEND_LIB) $(TEST_PRODUCTION_LIB) $(TEST_HOST_STEP_LIB) \
 	$(TEST_Q8_LIB) $(TEST_Q8_ATTENTION_LIB) $(TEST_GGUF_DEQUANT_LIB)
 
-# Keep every output that uses a flag set together, including standalone
-# benchmarks, real-model tests and intermediate test AIRs/metallibs.
-TEST_CONFIG_TARGETS := $(filter-out $(LIB) $(HOST_STEP_LIB),$(sort $(TEST_CPU_TARGETS) $(TEST_METAL_TARGETS))) \
+# Test AIRs compiled over the kernel headers, and the libraries linked from
+# those alone, record the headers' names (TEST_KERNEL_CONFIG), as
+# production's AIRs do, so that a removed or renamed header recompiles them;
+# host_step's records none, as HOST_STEP_LIB.
+TEST_KERNEL_CONFIG_TARGETS := $(TEST_Q8_KERNEL_AIRS) $(TEST_RESIDENCY_AIR) \
+	$(TEST_Q8_ATTENTION_LIB) $(TEST_GGUF_DEQUANT_AIR) $(TEST_GGUF_DEQUANT_LIB) $(TEST_GGUF_MOE_AIR) \
+	$(TEST_ATTENTION_STORE_AIR) $(TEST_STATE_CODEC_AIR) $(TEST_MESSAGE_GATE_AIR) \
+	$(TEST_RMS_NORM_EPILOGUE_AIR) $(TEST_MIX_CONV_PRECISION_AIR) $(TEST_KV_NVFP4_AIR)
+# Every other output that records the test configuration, including
+# standalone benchmarks, real-model tests and intermediate test AIRs/metallibs.
+TEST_CONFIG_TARGETS := $(filter-out $(LIB) $(HOST_STEP_LIB) $(TEST_KERNEL_CONFIG_TARGETS), \
+	$(sort $(TEST_CPU_TARGETS) $(TEST_METAL_TARGETS))) \
 	$(TEST_MODEL_RUNTIME_ORACLE) $(TEST_VISION_ENCODER_TEST) \
-	$(TEST_DECODE_PROFILE) $(TEST_TEACHER_LOGITS) $(TEST_ATTENTION_SWEEP) \
-	$(TEST_GGUF_PROJECTION_BENCHMARK) $(TEST_GGUF_MOE_BENCHMARK) $(DEEPSEEK41_FORWARD) \
-	$(TEST_Q8_AIR) $(TEST_Q8_KERNEL_AIRS) $(TEST_RESIDENCY_AIR) $(TEST_HOST_STEP_AIR) $(TEST_METAL_BACKEND_AIR) \
-	$(TEST_GGUF_DEQUANT_AIR) $(TEST_GGUF_MOE_AIR) $(TEST_ATTENTION_STORE_AIR) $(TEST_STATE_CODEC_AIR)
+	$(TEST_DECODE_PROFILE) $(TEST_TEACHER_LOGITS) $(TEST_ATTENTION_SWEEP) $(TEST_DRAFT_ATTENTION_SWEEP) \
+	$(TEST_DRAFT_SELECTOR_SWEEP) $(TEST_GRAPH_ENCODE_BENCHMARK) \
+	$(TEST_GGUF_PROJECTION_BENCHMARK) $(TEST_GGUF_MOE_BENCHMARK) $(TEST_VISION_TOWER_BENCHMARK) $(TEST_DENSE_LINEAR_BENCHMARK) \
+	$(TEST_MESSAGE_GATE_BENCHMARK) $(DEEPSEEK41_FORWARD) \
+	$(TEST_Q8_AIR) $(TEST_HOST_STEP_AIR) $(TEST_METAL_BACKEND_AIR)
 # Benchmarks and tools that build with the production flags.
 PRODUCTION_FLAG_TOOLS := $(TEST_BACKEND_BENCHMARK) $(WEIGHT_DIGESTS)
 SANITIZER_CONFIG_TARGETS := $(TEST_SLOT_FILE_ASAN) $(TEST_SLOT_FILE_TSAN) \
@@ -346,7 +396,7 @@ SANITIZER_CONFIG_TARGETS := $(TEST_SLOT_FILE_ASAN) $(TEST_SLOT_FILE_TSAN) \
 	$(TEST_FD_TRANSPORT_ASAN) $(TEST_FD_TRANSPORT_TSAN) \
 	$(TEST_NATIVE_LOOP_ASAN) $(TEST_NATIVE_LOOP_TSAN) \
 	$(TEST_ENGINE_SIM_ASAN) $(TEST_ENGINE_SIM_TSAN) \
-	$(TEST_ANE_FFN_CALIBRATION_ASAN) $(TEST_ANE_FFN_CALIBRATION_TSAN) \
+	$(TEST_ANE_FFN_CALIBRATION_ASAN) $(TEST_ANE_FFN_CALIBRATION_TSAN) $(TEST_ANE_FFN_BREAKER_ASAN) \
 	$(TEST_SPARSE_ROW_STORE_ASAN) $(TEST_SPARSE_ROW_STORE_TSAN) \
 	$(TEST_SSD_READERS_ASAN) $(TEST_SSD_READERS_TSAN) \
 	$(TEST_ELASTIC_KV_ASAN) $(TEST_ELASTIC_KV_TSAN) \
@@ -375,6 +425,7 @@ $(TEST_VERIFY_BUDGET): dev/tests/engine/verify_budget_test.cpp runtime/model/Ver
 		runtime/model/StepCosts.cpp
 $(TEST_LOOKUP_PROPOSALS): dev/tests/engine/lookup_proposals_test.cpp runtime/model/LookupProposals.cpp
 $(TEST_EXPERT_CHUNK_LAYOUT): dev/tests/engine/expert_chunk_layout_test.cpp
+$(TEST_EXPERT_ROUTING): dev/tests/engine/expert_routing_test.cpp dev/benchmarks/ExpertRouting.hpp
 $(TEST_GGUF_FILE): dev/tests/engine/gguf_file_test.cpp runtime/model/GgufFile.cpp \
 		runtime/model/WeightSource.cpp
 $(TEST_KV_PAGE_CACHE_TEST): runtime/engine/KvPool.cpp \
@@ -403,12 +454,13 @@ $(TEST_WEIGHT_SOURCE) $(TEST_GGUF_FILE) $(TEST_MEMORY_TEST) $(TEST_KV_PAGE_CACHE
 		$(TEST_MEMORY_AUDIT_TEST) $(TEST_MEMORY_GOVERNOR_TEST) $(TEST_MEMORY_LEDGER) $(TEST_STATUS_TEST) \
 		$(TEST_JSON_WRITER) \
 		$(TEST_Q8_CPU_TEST) $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
-		$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
+		$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_EXPERT_ROUTING) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
 		$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
 		$(TEST_LEGACY_WEIGHT_CACHE) $(TEST_PERSISTENT_CACHE) $(TEST_ENGINE_CACHE_TEST) $(TEST_CACHE_PROPERTY) \
 		$(TEST_PROTOCOL_TEST) \
 		$(TEST_FAKE_MEMORY) $(TEST_TIMING_PROFILE) \
-		$(TEST_ENGINE_TEST) $(TEST_FD_TRANSPORT_TEST) $(TEST_ANE_FFN_CALIBRATION): | $(ENGINE_TEST_BUILD)
+		$(TEST_ENGINE_TEST) $(TEST_FD_TRANSPORT_TEST) $(TEST_ANE_FFN_CALIBRATION) $(TEST_ANE_FFN_BREAKER): | \
+		$(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(TEST_INPUTS) -o $@
 
 # C++ tests linked with the frameworks.
@@ -425,17 +477,18 @@ $(TEST_OPERATOR_WORKSPACE): dev/tests/engine/operator_workspace_test.cc \
 $(TEST_EXECUTION_PLANS): dev/tests/engine/execution_plans_test.cc \
 		$(ENGINE_LIBRARY)
 $(TEST_KERNEL_SELECTION): dev/tests/engine/kernel_selection_test.cc \
-		$(ENGINE_LIBRARY)
+		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY)
 $(TEST_MODEL_EXECUTION_PLANS): dev/tests/engine/model_execution_plan_test.cpp \
 		$(ENGINE_LIBRARY)
 $(TEST_DRAFT_VOCABULARY): dev/tests/engine/draft_vocabulary_test.cpp $(ENGINE_LIBRARY)
+$(TEST_TRELLIS_MOE): dev/tests/engine/trellis_moe_test.cpp $(ENGINE_LIBRARY) $(LIB)
 $(TEST_VISION_METAL_TEST): dev/tests/engine/vision_metal_test.cpp \
 		$(ENGINE_LIBRARY) $(LIB)
 
 $(TEST_SAFETENSORS_CHECKPOINT) $(TEST_FAMILY_VALUES) $(TEST_VISION_PREPARATION) \
 		$(TEST_NATIVE_ARGUMENTS_TEST) $(TEST_ANE_FFN_STARTUP) $(TEST_MODEL_LOADING_TEST) $(TEST_OPERATOR_WORKSPACE) \
 		$(TEST_EXECUTION_PLANS) $(TEST_KERNEL_SELECTION) $(TEST_MODEL_EXECUTION_PLANS) $(TEST_DRAFT_VOCABULARY) \
-		$(TEST_VISION_METAL_TEST): | $(ENGINE_TEST_BUILD)
+		$(TEST_TRELLIS_MOE) $(TEST_VISION_METAL_TEST): | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(TEST_INPUTS) \
 		$(ENGINE_LINKFLAGS) -o $@
 $(TEST_COMMAND_LIMITS): dev/tests/engine/command_limits_test.cpp $(ENGINE_LIBRARY) | $(ENGINE_TEST_BUILD)
@@ -445,6 +498,10 @@ $(TEST_COMMAND_LIMITS): dev/tests/engine/command_limits_test.cpp $(ENGINE_LIBRAR
 $(TEST_MODEL_CONFIGURATION): dev/tests/engine/model_configuration_test.mm $(ENGINE_LIBRARY)
 $(TEST_DRAFT_PREPARATION): dev/tests/engine/draft_preparation_test.mm $(ENGINE_LIBRARY)
 $(TEST_GGUF_PROJECTION): dev/tests/engine/gguf_projection_test.mm $(ENGINE_LIBRARY) $(LIB)
+$(TEST_TRELLIS): dev/tests/engine/trellis_test.mm $(ENGINE_LIBRARY) $(LIB)
+$(TEST_TRELLIS_LINEAR): dev/tests/engine/trellis_linear_test.mm $(ENGINE_LIBRARY) $(LIB)
+$(TEST_LORA_PROJECTION): dev/tests/engine/lora_projection_test.mm $(ENGINE_LIBRARY) $(LIB)
+$(TEST_LORA_PEFT): dev/tests/engine/lora_peft_test.mm $(ENGINE_LIBRARY) $(LIB)
 $(TEST_ANE_FFN): dev/tests/engine/ane_ffn_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_LIBRARY) $(LIB)
 $(TEST_ANE_PROGRAM_FAULTS): dev/tests/engine/ane_program_faults_test.mm \
 		$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_LIBRARY) $(LIB)
@@ -466,26 +523,42 @@ $(TEST_Q8_ATTENTION_TEST): dev/tests/engine/q8_flash_attention_metal_test.mm \
 $(TEST_Q8_PREFILL_TEST): dev/tests/engine/q8_chunked_prefill_metal_test.mm \
 		$(ENGINE_LIBRARY) $(TEST_Q8_ATTENTION_LIB)
 $(TEST_GGUF_MOE): dev/tests/engine/gguf_moe_test.mm \
-		$(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
+		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
 # The same test at Qwen3.8-Flash-Next's 512 experts, 10 per token and expert
 # width 640.
 $(TEST_GGUF_MOE_E512): dev/tests/engine/gguf_moe_test.mm \
-		$(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
+		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
 $(TEST_GGUF_MOE_E512): ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INTERMEDIATE=640 \
 		-DGGUF_MOE_EXPERTS=512 -DGGUF_MOE_TOP_K=10
 # The same test at Flint's routing: 256 experts, 6 per token by a sigmoid
 # router, expert width 512, and a shared expert of two ungated slices.
 $(TEST_GGUF_MOE_SIGMOID): dev/tests/engine/gguf_moe_test.mm \
-		$(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
+		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
 $(TEST_GGUF_MOE_SIGMOID): ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INTERMEDIATE=512 \
 		-DGGUF_MOE_EXPERTS=256 -DGGUF_MOE_TOP_K=6 -DGGUF_MOE_ROUTER=SigmoidNormalized \
 		-DGGUF_MOE_SHARED_SLICES=2 -DGGUF_MOE_SHARED_GATE=false
+# The same test at a biased sigmoid router: 16 experts, the top 8 by
+# sigmoid(score) plus a per-expert bias, weights scaled by 8, no shared expert
+# and the SwiGLU softcapped at 4 (gate) and 25 (up), expert width 320 (down
+# rows that are not whole 256-element NVFP4 blocks) on a hidden size of 256,
+# in the formats of the model it serves.
+$(TEST_GGUF_MOE_BIASED): dev/tests/engine/gguf_moe_test.mm \
+		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
+$(TEST_GGUF_MOE_BIASED): ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INTERMEDIATE=320 \
+		-DGGUF_MOE_EXPERTS=16 -DGGUF_MOE_TOP_K=8 -DGGUF_MOE_ROUTER=SigmoidNormalized \
+		-DGGUF_MOE_SHARED_SLICES=0 -DGGUF_MOE_SHARED_GATE=false -DGGUF_MOE_SELECTION_BIAS=true \
+		-DGGUF_MOE_ROUTED_SCALE=8.0f -DGGUF_MOE_GATE_SOFTCAP=4 -DGGUF_MOE_UP_SOFTCAP=25
+# The same test at DeepSeek-V4.1-Flash's routing: 384 experts, the top 6 by
+# sqrt(softplus(score)) plus a per-expert bias, weights scaled by 1.5, one
+# ungated shared slice and SwiGLUs clamped at 10, expert width 256 on a hidden
+# size of 512.
 $(TEST_GGUF_MOE_DEEPSEEK): dev/tests/engine/gguf_moe_test.mm \
-		$(ENGINE_LIBRARY) $(LIB)
+		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
 $(TEST_GGUF_MOE_DEEPSEEK): ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=512 -DGGUF_MOE_INTERMEDIATE=256 \
 		-DGGUF_MOE_EXPERTS=384 -DGGUF_MOE_TOP_K=6 -DGGUF_MOE_ROUTER=SqrtSoftplusNormalized \
-		-DGGUF_MOE_SHARED_SLICES=1 -DGGUF_MOE_SHARED_GATE=false -DGGUF_MOE_ROUTE_SCALE=1.5f \
-		-DGGUF_MOE_SWIGLU_LIMIT=0.75f
+		-DGGUF_MOE_SHARED_SLICES=1 -DGGUF_MOE_SHARED_GATE=false -DGGUF_MOE_SELECTION_BIAS=true \
+		-DGGUF_MOE_ROUTED_SCALE=1.5f -DGGUF_MOE_GATE_SOFTCAP=0 -DGGUF_MOE_UP_SOFTCAP=0 \
+		-DGGUF_MOE_SWIGLU_LIMIT=10.0f
 $(TEST_EXPERT_STORE): dev/tests/engine/expert_store_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_KV_BLOCK_CACHE): dev/tests/engine/kv_block_cache_test.mm \
@@ -496,6 +569,8 @@ $(TEST_QWEN4_KERNELS): dev/tests/engine/qwen4_kernels_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_DEEPSEEK41_KERNELS): dev/tests/engine/deepseek41_kernels_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_CONVOLUTION_MIX_KERNELS): dev/tests/engine/convolution_mix_kernels_test.mm \
+		dev/tests/engine/message_gate_reference.h $(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
 $(TEST_GDN_METAL_TEST): dev/tests/engine/gdn_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_STATE_CODEC_TEST): dev/tests/engine/state_codec_metal_test.mm \
@@ -504,6 +579,8 @@ $(TEST_ATTENTION_PLAN): dev/tests/engine/paged_attention_plan_test.mm \
 		$(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
 $(TEST_ATTENTION_VARIANTS): dev/tests/engine/attention_variants_metal_test.mm \
 		$(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
+$(TEST_RELATIVE_ATTENTION): dev/tests/engine/relative_attention_metal_test.mm \
+		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_ROPE_TABLES): dev/tests/engine/rope_tables_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_LINEAR_PLAN): dev/tests/engine/linear_plan_test.mm \
@@ -522,7 +599,11 @@ $(TEST_TARGET_SAMPLING_TEST): dev/tests/engine/target_sampling_metal_test.mm \
 $(TEST_TARGET_SAMPLING_WIDE_TEST): dev/tests/engine/target_sampling_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_TARGET_SAMPLING_WIDE_TEST): ENGINE_TEST_CXXFLAGS += -DTARGET_SAMPLING_LANE_ROWS=16
-$(TEST_VISION_ATTENTION_TEST): dev/tests/engine/vision_attention_metal_test.mm \
+$(TEST_DENSE_ATTENTION_TEST): dev/tests/engine/dense_attention_metal_test.mm \
+		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_DENSE_LINEAR_TEST): dev/tests/engine/dense_linear_metal_test.mm \
+		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_INKLING_VISION_METAL_TEST): dev/tests/engine/inkling_vision_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_Q8_METAL_TEST): dev/tests/engine/q8_paged_kv_metal_test.mm
 $(TEST_Q8_STORAGE_TEST): dev/tests/engine/q8_page_storage_test.mm \
@@ -540,38 +621,56 @@ $(TEST_MODEL_RUNTIME_ORACLE): dev/tests/engine/model_runtime_oracle_test.mm \
 		$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(ENGINE_LIBRARY) $(LIB) $(BUILD_ID_HEADER)
 # The oracle remembers the split's calibration under the build, as the engine does.
 $(TEST_MODEL_RUNTIME_ORACLE): ENGINE_TEST_CXXFLAGS += -include $(BUILD_ID_HEADER)
-$(TEST_DECODE_PROFILE): dev/benchmarks/decode_profile.mm \
+$(TEST_DECODE_PROFILE): dev/benchmarks/decode_profile.mm dev/benchmarks/ExpertRouting.hpp \
 		dev/tools/LoadOptions.hpp \
 		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(ENGINE_LIBRARY) $(LIB)
+$(TEST_INKLING2_TARGET): dev/tests/engine/inkling2_target_test.mm \
+		$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(ENGINE_LIBRARY) $(LIB)
 $(TEST_TEACHER_LOGITS): dev/benchmarks/teacher_logits.mm \
 		dev/tools/LoadOptions.hpp \
 		$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(ENGINE_LIBRARY) $(LIB)
 $(TEST_ATTENTION_SWEEP): dev/benchmarks/attention_sweep.mm \
 		dev/benchmarks/DispatchReplay.hpp \
 		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_DRAFT_ATTENTION_SWEEP): dev/benchmarks/draft_attention_sweep.mm \
+		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_DRAFT_SELECTOR_SWEEP): dev/benchmarks/draft_selector_sweep.mm \
+		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_GRAPH_ENCODE_BENCHMARK): dev/benchmarks/graph_encode_benchmark.mm \
+		$(ENGINE_LIBRARY) $(TEST_METAL_BACKEND_LIB)
 $(TEST_GGUF_PROJECTION_BENCHMARK): dev/benchmarks/gguf_projection_benchmark.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_GGUF_MOE_BENCHMARK): dev/benchmarks/gguf_moe_benchmark.mm \
 		dev/benchmarks/DispatchReplay.hpp \
 		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_MESSAGE_GATE_BENCHMARK): dev/benchmarks/message_gate_benchmark.mm $(ENGINE_LIBRARY) $(LIB)
+$(TEST_VISION_TOWER_BENCHMARK): dev/benchmarks/vision_tower_benchmark.mm $(ENGINE_LIBRARY) $(LIB)
+$(TEST_DENSE_LINEAR_BENCHMARK): dev/benchmarks/dense_linear_benchmark.mm $(ENGINE_LIBRARY) $(LIB)
 
-$(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(TEST_ANE_FFN) \
+$(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(TEST_TRELLIS) $(TEST_TRELLIS_LINEAR) $(TEST_LORA_PROJECTION) $(TEST_LORA_PEFT) \
+		$(TEST_ANE_FFN) \
 		$(TEST_ANE_PROGRAM_FAULTS) $(TEST_GGUF_DEQUANT) $(TEST_GGUF_ROTATION) \
 		$(TEST_GGUF_REFERENCE) $(TEST_GGUF_PLANNER) $(TEST_GGUF_PREPARATION) \
 		$(TEST_BOOTSTRAP_TEST) $(TEST_RESOURCES_TEST) \
 		$(TEST_KV_PAGE_TIER_TEST) $(TEST_QWEN_STATE_TEST) $(TEST_Q8_ATTENTION_TEST) \
 		$(TEST_Q8_PREFILL_TEST) $(TEST_GGUF_MOE) $(TEST_GGUF_MOE_E512) $(TEST_GGUF_MOE_SIGMOID) \
+		$(TEST_GGUF_MOE_BIASED) \
 		$(TEST_GGUF_MOE_DEEPSEEK) \
 		$(TEST_EXPERT_STORE) $(TEST_KV_BLOCK_CACHE) $(TEST_KV_HISTORY_STREAM) $(TEST_QWEN4_KERNELS) \
-		$(TEST_DEEPSEEK41_KERNELS) $(TEST_GDN_METAL_TEST) $(TEST_STATE_CODEC_TEST) $(TEST_ATTENTION_PLAN) $(TEST_LINEAR_PLAN) \
+		$(TEST_INKLING2_TARGET) \
+		$(TEST_CONVOLUTION_MIX_KERNELS) $(TEST_DEEPSEEK41_KERNELS) \
+		$(TEST_GDN_METAL_TEST) $(TEST_STATE_CODEC_TEST) $(TEST_ATTENTION_PLAN) $(TEST_LINEAR_PLAN) \
 		$(TEST_DFLASH_BATCH_CONTROL_TEST) $(TEST_DRAFT_ATTENTION_TEST) \
 		$(TEST_GDN_DECODE_TEST) $(TEST_DRAFT_SELECTOR_TEST) \
-		$(TEST_TARGET_SAMPLING_TEST) $(TEST_TARGET_SAMPLING_WIDE_TEST) $(TEST_VISION_ATTENTION_TEST) \
-		$(TEST_Q8_METAL_TEST) $(TEST_Q8_STORAGE_TEST) $(TEST_ATTENTION_VARIANTS) $(TEST_ROPE_TABLES) \
+		$(TEST_TARGET_SAMPLING_TEST) $(TEST_TARGET_SAMPLING_WIDE_TEST) $(TEST_DENSE_ATTENTION_TEST) $(TEST_INKLING_VISION_METAL_TEST) \
+		$(TEST_DENSE_LINEAR_TEST) $(TEST_Q8_METAL_TEST) $(TEST_Q8_STORAGE_TEST) $(TEST_ATTENTION_VARIANTS) \
+		$(TEST_RELATIVE_ATTENTION) $(TEST_ROPE_TABLES) \
 		$(TEST_METAL_BACKEND_TEST) $(TEST_HANDOFF_TEST) $(TEST_PRESSURE_SERVING) $(TEST_VISION_ENCODER_TEST) \
 		$(TEST_MODEL_RUNTIME_ORACLE) \
-		$(TEST_DECODE_PROFILE) $(TEST_TEACHER_LOGITS) $(TEST_ATTENTION_SWEEP) \
-		$(TEST_GGUF_PROJECTION_BENCHMARK) $(TEST_GGUF_MOE_BENCHMARK): | $(ENGINE_TEST_BUILD)
+		$(TEST_DECODE_PROFILE) $(TEST_TEACHER_LOGITS) $(TEST_ATTENTION_SWEEP) $(TEST_DRAFT_ATTENTION_SWEEP) \
+		$(TEST_DRAFT_SELECTOR_SWEEP) $(TEST_GRAPH_ENCODE_BENCHMARK) \
+		$(TEST_GGUF_PROJECTION_BENCHMARK) $(TEST_GGUF_MOE_BENCHMARK) $(TEST_VISION_TOWER_BENCHMARK) $(TEST_DENSE_LINEAR_BENCHMARK) \
+		$(TEST_MESSAGE_GATE_BENCHMARK): | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $(TEST_INPUTS) \
 		$(ENGINE_LINKFLAGS) -o $@
 
@@ -601,8 +700,9 @@ $(TEST_BACKEND_BENCHMARK): dev/benchmarks/backend_benchmark.mm \
 $(TEST_Q8_AIR): dev/tests/engine/q8_page_format_oracle.metal runtime/metal/abi/ExecutionGeometry.h
 $(TEST_METAL_BACKEND_AIR): dev/tests/engine/metal_backend_test.metal
 $(TEST_ATTENTION_STORE_AIR): dev/tests/engine/attention_store_test.metal $(KERNEL_HEADERS)
+$(TEST_RMS_NORM_EPILOGUE_AIR): dev/tests/engine/rms_norm_epilogue_test.metal $(KERNEL_HEADERS)
 
-$(TEST_Q8_AIR) $(TEST_METAL_BACKEND_AIR) $(TEST_ATTENTION_STORE_AIR): | $(ENGINE_TEST_BUILD)
+$(TEST_Q8_AIR) $(TEST_METAL_BACKEND_AIR) $(TEST_ATTENTION_STORE_AIR) $(TEST_RMS_NORM_EPILOGUE_AIR): | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(METAL) $(TEST_METALFLAGS) -c $(filter %.metal,$^) -o $@
 
 $(ENGINE_TEST_BUILD)/kernels/%.air: runtime/metal/kernels/%.metal \
@@ -617,11 +717,18 @@ $(ENGINE_TEST_BUILD)/kernels/%.air: runtime/metal/kernels/%.metal \
 # (gguf-dequant's AIR does not depend on -O3 with metal 32023, but that of
 # some kernels, moe_gguf's among them, does). The state codec's test kernel
 # stores codes as the decode kernels do, under the fast math that may drop a
-# NaN.
+# NaN, and the NVFP4 codec's steps as the KV store and reads run them. The
+# message gate's reference kernels compile as the engine compiled them while
+# it ran them.
 $(TEST_GGUF_DEQUANT_AIR): dev/tests/engine/gguf_dequant_test.metal
 $(TEST_GGUF_MOE_AIR): dev/tests/engine/gguf_moe_test.metal
 $(TEST_STATE_CODEC_AIR): dev/tests/engine/state_codec_test.metal
-$(TEST_GGUF_DEQUANT_AIR) $(TEST_GGUF_MOE_AIR) $(TEST_STATE_CODEC_AIR): $(KERNEL_HEADERS) | $(ENGINE_TEST_BUILD)
+$(TEST_MESSAGE_GATE_AIR): dev/tests/engine/message_gate_test.metal dev/tests/engine/message_gate_reference.h
+$(TEST_MIX_CONV_PRECISION_AIR): dev/tests/engine/mix_conv_precision_test.metal
+$(TEST_KV_NVFP4_AIR): dev/tests/engine/kv_nvfp4_test.metal
+$(TEST_GGUF_DEQUANT_AIR) $(TEST_GGUF_MOE_AIR) $(TEST_STATE_CODEC_AIR) $(TEST_MESSAGE_GATE_AIR) \
+		$(TEST_MIX_CONV_PRECISION_AIR) $(TEST_KV_NVFP4_AIR): $(KERNEL_HEADERS) \
+		| $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $(filter %.metal,$^) -o $@
 
 # Test libraries, each linked from the AIRs it lists.
@@ -633,10 +740,12 @@ $(TEST_HOST_STEP_LIB): $(TEST_HOST_STEP_AIR)
 # The production kernels and test kernels in one library, for the kernel
 # tests that run test kernels between production dispatches:
 # metal_backend_test.metal's copies, gguf_moe_test.metal's gate and up
-# passes apart, and state_codec_test.metal's decode fold codes. It relinks
-# whenever the production library does.
+# passes apart, state_codec_test.metal's decode fold codes,
+# message_gate_test.metal's reference path and kv_nvfp4_test.metal's codec
+# steps. It relinks whenever the production library does.
 $(TEST_PRODUCTION_LIB): $(PRODUCTION_AIRS) $(TEST_METAL_BACKEND_AIR) $(TEST_GGUF_MOE_AIR) $(TEST_ATTENTION_STORE_AIR) \
-		$(TEST_STATE_CODEC_AIR) \
+		$(TEST_STATE_CODEC_AIR) $(TEST_MESSAGE_GATE_AIR) $(TEST_RMS_NORM_EPILOGUE_AIR) $(TEST_MIX_CONV_PRECISION_AIR) \
+		$(TEST_KV_NVFP4_AIR) \
 		$(LIB)
 
 $(TEST_GGUF_DEQUANT_LIB) $(TEST_Q8_LIB) $(TEST_Q8_ATTENTION_LIB) $(TEST_METAL_BACKEND_LIB) \
@@ -661,7 +770,8 @@ test-engine: test-engine-cpu test-engine-metal
 # engine-sim, the slowest, runs last.
 ENGINE_CPU_FAILED := $(ENGINE_TEST_BUILD)/test-engine-cpu.failed
 ENGINE_CPU_STEP = @step() { echo "$$*"; "$$@" || echo "$$*" >> $(ENGINE_CPU_FAILED); }; step
-test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENCHMARK)
+test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENCHMARK) $(TEST_DECODE_PROFILE) \
+		$(TEST_TEACHER_LOGITS)
 	@: > $(ENGINE_CPU_FAILED)
 	$(ENGINE_CPU_STEP) $(TEST_SLOT_FILE)
 	$(ENGINE_CPU_STEP) $(TEST_KV_SLOT_FORMAT)
@@ -686,8 +796,12 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_LINEAR_PLAN) --cpu
 	$(ENGINE_CPU_STEP) /bin/sh dev/tests/attention_sweep_cli.sh $(TEST_ATTENTION_SWEEP)
 	$(ENGINE_CPU_STEP) /bin/sh dev/tests/backend_benchmark_cli.sh $(TEST_BACKEND_BENCHMARK) $(MODEL_CONFIGS)
+	$(ENGINE_CPU_STEP) $(TEST_EXPERT_ROUTING)
+	$(ENGINE_CPU_STEP) /bin/sh dev/tests/decode_profile_cli.sh $(TEST_DECODE_PROFILE) $(MODEL_CONFIGS)
+	$(ENGINE_CPU_STEP) /bin/sh dev/tests/teacher_logits_cli.sh $(TEST_TEACHER_LOGITS)
 	$(ENGINE_CPU_STEP) $(TEST_OPERATOR_WORKSPACE)
 	$(ENGINE_CPU_STEP) $(TEST_ANE_FFN_CALIBRATION)
+	$(ENGINE_CPU_STEP) $(TEST_ANE_FFN_BREAKER)
 	$(ENGINE_CPU_STEP) $(TEST_ANE_FFN_STARTUP)
 	$(ENGINE_CPU_STEP) $(TEST_EXECUTION_PLANS)
 	$(ENGINE_CPU_STEP) $(TEST_KERNEL_SELECTION) dev/tests/engine/kernel_selection_golden.txt
@@ -729,6 +843,11 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_GGUF_DEQUANT) $(TEST_GGUF_DEQUANT_LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_ROTATION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_PROJECTION) $(TEST_PRODUCTION_LIB)
+	$(METAL_TEST_ENV) $(TEST_TRELLIS) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_TRELLIS_LINEAR) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_TRELLIS_MOE) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_LORA_PROJECTION) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_LORA_PEFT) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_ANE_FFN) $(LIB) kernels
 	$(TEST_ANE_FFN) $(LIB) split
 	$(TEST_ANE_FFN) $(LIB) faults
@@ -736,7 +855,10 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(TEST_ANE_PROGRAM_FAULTS) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_MOE) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_MOE_E512) $(TEST_PRODUCTION_LIB)
+	$(METAL_TEST_ENV) $(TEST_GGUF_MOE) $(TEST_PRODUCTION_LIB) chained-stress 1
+	$(METAL_TEST_ENV) $(TEST_GGUF_MOE_E512) $(TEST_PRODUCTION_LIB) chained-stress 1
 	$(METAL_TEST_ENV) $(TEST_GGUF_MOE_SIGMOID) $(TEST_PRODUCTION_LIB)
+	$(METAL_TEST_ENV) $(TEST_GGUF_MOE_BIASED) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_MOE_DEEPSEEK) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_EXPERT_STORE) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_KV_BLOCK_CACHE) $(LIB)
@@ -744,8 +866,14 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_QWEN4_KERNELS) $(LIB)
 	$(TEST_QWEN4_KERNELS) $(LIB) bitwise
 	$(METAL_TEST_ENV) $(TEST_DEEPSEEK41_KERNELS) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_INKLING2_TARGET) $(LIB) dev/tests/fixtures/inkling2-target
+	$(TEST_INKLING2_TARGET) $(LIB) dev/tests/fixtures/inkling2-target bitwise
+	$(METAL_TEST_ENV) $(TEST_CONVOLUTION_MIX_KERNELS) $(TEST_PRODUCTION_LIB)
+	$(TEST_CONVOLUTION_MIX_KERNELS) $(TEST_PRODUCTION_LIB) bitwise
 	$(METAL_TEST_ENV) $(TEST_ATTENTION_PLAN) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_ATTENTION_VARIANTS) $(TEST_PRODUCTION_LIB)
+	$(METAL_TEST_ENV) $(TEST_RELATIVE_ATTENTION) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_KERNEL_SELECTION) --library $(LIB) dev/tests/engine/kernel_selection_golden.txt
 	$(METAL_TEST_ENV) $(TEST_ROPE_TABLES) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_LINEAR_PLAN) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_RESOURCES_TEST) $(LIB)
@@ -765,7 +893,9 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_TARGET_SAMPLING_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TARGET_SAMPLING_WIDE_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_VISION_METAL_TEST) $(LIB)
-	$(METAL_TEST_ENV) $(TEST_VISION_ATTENTION_TEST) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_DENSE_ATTENTION_TEST) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_DENSE_LINEAR_TEST) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_INKLING_VISION_METAL_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_METAL_BACKEND_TEST) $(TEST_METAL_BACKEND_LIB)
 	$(METAL_TEST_ENV) $(TEST_HANDOFF_TEST) $(TEST_METAL_BACKEND_LIB)
 	$(METAL_TEST_ENV) $(TEST_PRESSURE_SERVING) $(LIB)
@@ -774,24 +904,32 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 # The vision fixture is named after the installed model's family, which its
 # model.json records. Nothing is printed when the installation serves no
 # vision (vision_format none: --language-only, or a GGUF without an mmproj).
+# vision-encoder runs twice: under shader validation, where it holds the fp32
+# parity on real shapes and compares no embedding digests (validation
+# compiles the shaders to other bits), and without it, where it compares the
+# fixture's pinned digests too.
 # ORACLE_ARGS: options every run of the runtime oracle takes besides its own,
 # as the oracle takes them (model_runtime_oracle_test.mm), an option given
 # twice taking its later value. A block-sparse target's spill check runs in
-# each: by default, with two staging buffers, and at 32K tokens with the
-# cache's default window, so a --spill-tokens here replaces the size of all
-# three. Each stops before its prompts, naming what fits, where the memory
+# each but the last: by default, with two staging buffers, and at 32K tokens
+# with the cache's default window, so a --spill-tokens here replaces the
+# size of each. The last checks a branched lane's path against the
+# same step with its tree's other rows replaced, on a backend that runs every
+# expert tile on the staged tile (--siblings-only). Each stops before its
+# prompts, naming what fits, where the memory
 # plan's limit leaves less than it holds beside the weights: up to 4.3 GB
 # for Qwen3.8-Flash-Next's default checks, and 5.9 GB for its 32K check (on
 # the 24 GB M6, 11-02: the spill runtime's arenas 2.27 GB, four FP32 lane
 # states 1.11 GB, 17 Full extents 1.84 GB, the hot block cache's floor for
-# two lanes 0.61 GB, Index extents and staging). On a 24 GB Mac all three
-# runs take ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M", or
+# two lanes 0.61 GB, Index extents and staging). On a 24 GB Mac every run
+# takes ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M", or
 # "--expert-memory 5632M --ple-memory 237M" where the installation serves
 # vision, whose default checks alone fit only up to about 7700M of experts
 # (docs/validate.md). Without --ple-memory the oracle loads
 # Qwen3.8-Flash-Next's PLE table whole (the weights then need 37555 MiB, M6
 # 11-03) where splash serve streams it; 237M is the row cache splash serve
-# gives it on the M6.
+# gives it on the M6. Qwen4-35B-A3B's runs take --ple-memory 198M, about the
+# row cache splash serve gives its 10986 MiB table (199 MiB, docs/validate.md).
 ORACLE_ARGS ?=
 VISION_FIXTURE_FAMILY := import json, pathlib, sys; \
 	model = json.loads((pathlib.Path(sys.argv[1]) / "model.json").read_text()); \
@@ -801,21 +939,32 @@ test-real: preflight $(TARGET) $(TEST_MODEL_RUNTIME_ORACLE) \
 	family=$$($(BUILD_ID_PYTHON) -c '$(VISION_FIXTURE_FAMILY)' "$(MODEL_ROOT)") && \
 		if test -n "$$family"; then \
 			$(METAL_TEST_ENV) $(TEST_VISION_ENCODER_TEST) $(LIB) "$(MODEL_ROOT)" \
+				dev/tests/fixtures/vision-parity/$$family && \
+			$(TEST_VISION_ENCODER_TEST) $(LIB) "$(MODEL_ROOT)" \
 				dev/tests/fixtures/vision-parity/$$family; \
 		else echo "vision parity: skipped, the installation serves text only"; fi
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 $(ORACLE_ARGS)
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --state-format bf16 \
 		--spill-buffers 2 $(ORACLE_ARGS)
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --spill-tokens 32768 --spill-window 64 $(ORACLE_ARGS)
+	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --lanes 8 $(ORACLE_ARGS)
+	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --lanes 8 --siblings-only $(ORACLE_ARGS)
 
 .PHONY: benchmark-backend \
-	benchmark-decode-profile benchmark-attention-sweep \
+	benchmark-decode-profile benchmark-attention-sweep benchmark-graph-encode \
 	benchmark-gguf-projection benchmark-gguf-moe teacher-logits
 # decode-profile replays the installed model's prefill and decode commands as
 # separate dispatches; DECODE_PROFILE_ARGS passes --prompt-tokens/--cycles,
-# or --images HxW[,HxW...] for the vision encoder on synthetic images.
+# or --images HxW[,HxW...] for the vision encoder on synthetic images. A text
+# profile's chat requests go in the model's own tokens: chat_prompts renders
+# them with its tokenizer and chat template and gives --chat-tokens, the file
+# DECODE_PROFILE_CHAT_TOKENS, where they are not the built-in ones (another
+# family's than Qwen's or Flint's).
+DECODE_PROFILE_CHAT_TOKENS := $(ENGINE_TEST_BUILD)/decode-profile-chat-tokens.txt
 benchmark-decode-profile: preflight $(TARGET) $(TEST_DECODE_PROFILE) $(LIB)
-	$(TEST_DECODE_PROFILE) $(LIB) "$(MODEL_ROOT)" $(DECODE_PROFILE_ARGS)
+	chat_tokens=$$($(if $(filter --images,$(DECODE_PROFILE_ARGS)),true,$(PYTHON) -m dev.benchmarks.chat_prompts \
+		decode-profile "$(MODEL_ROOT)" $(DECODE_PROFILE_CHAT_TOKENS))) && \
+		$(TEST_DECODE_PROFILE) $(LIB) "$(MODEL_ROOT)" $$chat_tokens $(DECODE_PROFILE_ARGS)
 
 # The installed model's teacher-forced logits over windows of a token-id file,
 # for parity checks against another engine; TEACHER_LOGITS_ARGS passes
@@ -829,20 +978,26 @@ teacher-logits: preflight $(TARGET) $(TEST_TEACHER_LOGITS) $(LIB)
 benchmark-attention-sweep: $(TEST_ATTENTION_SWEEP) $(LIB)
 	$(TEST_ATTENTION_SWEEP) $(LIB) $(ATTENTION_SWEEP_ARGS)
 
+# The host side of a command, weight-free: building a CommandGraph by the
+# dispatch's binding count, submitting it and freeing it, and a decode
+# arena's batch views; GRAPH_ENCODE_ARGS passes --dispatches/--repeat.
+benchmark-graph-encode: $(TEST_GRAPH_ENCODE_BENCHMARK) $(TEST_METAL_BACKEND_LIB)
+	$(TEST_GRAPH_ENCODE_BENCHMARK) $(TEST_METAL_BACKEND_LIB) $(GRAPH_ENCODE_ARGS)
+
 # One GGUF projection on both decode tiles at every lane count and K split
 # (the split tiers of runtime/ops/LinearGguf.cpp), or with prefill=R[,R...]
 # on the 128-row prefill tile at each chunk of R rows; the float formats
 # float-bf16 and float-f32 time the float projection on both float tiles.
 # GGUF_PROJECTION_ARGS passes <fmt[+fmt+fmt]> <N[+N+N]> <K>
-# [none|residual|gateup] [rounds] [prefill=R[,R...]].
+# [none|residual|gateup] [rounds] [prefill=R[,R...]|rows=R[,R...]].
 GGUF_PROJECTION_ARGS ?= q4k 5120 8192
 benchmark-gguf-projection: $(TEST_GGUF_PROJECTION_BENCHMARK) $(LIB)
 	$(TEST_GGUF_PROJECTION_BENCHMARK) $(LIB) $(GGUF_PROJECTION_ARGS)
 
 # One MoE layer in GGUF formats, on the device's plans (ops/MoE.cpp);
-# GGUF_MOE_ARGS passes [35b|flash-next|flint|deepseek] [rounds] [gate/up
-# format] [down format] [shared format] (35b, q4k q5k q80 by default), or
-# repack [rounds] for the expert repack.
+# GGUF_MOE_ARGS passes [35b|flash-next|flint|HxIxExK] [rounds] [gate/up format]
+# [down format] [shared format] (35b, q4k q5k q80 by default), or repack
+# [rounds] for the expert repack.
 benchmark-gguf-moe: $(TEST_GGUF_MOE_BENCHMARK) $(LIB)
 	$(TEST_GGUF_MOE_BENCHMARK) $(LIB) $(GGUF_MOE_ARGS)
 
@@ -931,6 +1086,8 @@ $(TEST_ENGINE_SIM) $(TEST_ENGINE_SIM_ASAN) $(TEST_ENGINE_SIM_TSAN): \
 		dev/tests/engine/engine_sim_test.cpp
 $(TEST_ANE_FFN_CALIBRATION) $(TEST_ANE_FFN_CALIBRATION_ASAN) $(TEST_ANE_FFN_CALIBRATION_TSAN): \
 		runtime/ops/AneFfnCalibration.cpp dev/tests/engine/ane_ffn_calibration_test.cpp
+$(TEST_ANE_FFN_BREAKER) $(TEST_ANE_FFN_BREAKER_ASAN): \
+		runtime/ops/AneFfnCalibration.cpp dev/tests/engine/ane_ffn_breaker_test.cpp
 $(TEST_MEMORY_TEST) $(TEST_MEMORY_PLAN_ASAN): runtime/metal/DeviceCapabilities.cpp \
 		runtime/engine/MemoryPlan.cpp runtime/engine/StreamedMemoryPlan.cpp \
 		dev/tests/engine/engine_memory_plan_test.cpp
@@ -949,7 +1106,10 @@ $(SANITIZER_CONFIG_TARGETS): | $(ENGINE_SANITIZER_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_SANITIZER_CXXFLAGS) -fsanitize=$(SANITIZERS) \
 		$(TEST_INPUTS) -o $@
 
-.PHONY: test-sanitizers
+.PHONY: test-sanitizers test-sanitizers-asan test-sanitizers-tsan test-sanitizers-engine-sim-tsan \
+	test-sanitizers-engine-sim-tsan-apart test-sanitizers-engine-sim-tsan-rest \
+	test-sanitizers-cache-property-tsan $(addprefix test-sanitizers-cache-property-,\
+	$(foreach test,runs take take-used,asan-$(test) tsan-$(test)))
 ASAN_TEST_ENV := ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 \
 	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
 TSAN_TEST_ENV := TSAN_OPTIONS=halt_on_error=1
@@ -960,68 +1120,104 @@ TSAN_TEST_ENV := TSAN_OPTIONS=halt_on_error=1
 # test-engine-cpu runs every scenario.
 ENGINE_SIM_SANITIZER_SKIPPED := sim/testRegrowthAfterABurstTakesOnlyCacheThatFreesNow \
 	sim/testChurnKeepsItsBoundsWhereLanesConvert
-# The names of sim binary $(1)'s scenarios but the skipped ones, for --filter.
-engine_sim_sanitizer_scenarios = "$$($(1) --list | grep -v -x -F $(foreach name,$(ENGINE_SIM_SANITIZER_SKIPPED),-e $(name)) | paste -s -d , -)"
-test-sanitizers: $(SANITIZER_CONFIG_TARGETS)
+# The names of sim binary $(1)'s scenarios but the skipped ones and those
+# $(2) names, for --filter.
+engine_sim_sanitizer_scenarios = "$$($(1) --list | grep -v -x -F $(foreach name,$(ENGINE_SIM_SANITIZER_SKIPPED) $(2),-e $(name)) | paste -s -d , -)"
+# test-sanitizers runs the CPU tests that start threads under AddressSanitizer
+# with UndefinedBehavior (test-sanitizers-asan) and under ThreadSanitizer
+# (test-sanitizers-tsan), the two longest runs under ThreadSanitizer in parts
+# of their own (test-sanitizers-engine-sim-tsan and
+# test-sanitizers-cache-property-tsan). Each part builds only what it runs, so
+# hosted CI runs the four on runners of their own beside one another; and the
+# longest runs split, to run beside one another under make -j: cache-property's
+# three tests (a third of its time each) and, under ThreadSanitizer,
+# engine-sim's longest scenario (more than half its time) and the rest. Each
+# part takes at most 10 minutes there, where the 54 minutes of tests ran one
+# after another (12-02).
+SANITIZER_TSAN_ALONE := $(TEST_ENGINE_SIM_TSAN) $(TEST_CACHE_PROPERTY_TSAN)
+CACHE_PROPERTY_ASAN_TESTS := $(addprefix test-sanitizers-cache-property-asan-,runs take take-used)
+test-sanitizers: test-sanitizers-asan test-sanitizers-tsan test-sanitizers-engine-sim-tsan \
+	test-sanitizers-cache-property-tsan
+
+test-sanitizers-asan: $(filter %-asan-ubsan,$(SANITIZER_CONFIG_TARGETS)) \
+	$(CACHE_PROPERTY_ASAN_TESTS)
 	$(ASAN_TEST_ENV) $(TEST_SLOT_FILE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_SLOT_FILE_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_KV_SLOT_FORMAT_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_KV_PAGE_TIER_HOST_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_KV_PAGE_TIER_HOST_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_DISK_SPACE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_DISK_SPACE_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_CACHE_DIRECTORY_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_CACHE_DIRECTORY_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_PERSISTENT_CACHE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_PERSISTENT_CACHE_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_ENGINE_CACHE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_ENGINE_CACHE_TSAN)
-	$(ASAN_TEST_ENV) $(TEST_CACHE_PROPERTY_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_CACHE_PROPERTY_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_PROTOCOL_ASAN) dev/tests/engine/protocol_golden.txt
-	$(TSAN_TEST_ENV) $(TEST_PROTOCOL_TSAN) dev/tests/engine/protocol_golden.txt
 	$(ASAN_TEST_ENV) $(TEST_ENGINE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_ENGINE_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_RAGGED_SCHEDULER_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_RAGGED_SCHEDULER_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_MODEL_BOUNDARY_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_MODEL_BOUNDARY_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_FAKE_MEMORY_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_FAKE_MEMORY_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_TIMING_PROFILE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_TIMING_PROFILE_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_FD_TRANSPORT_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_FD_TRANSPORT_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_NATIVE_LOOP_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_NATIVE_LOOP_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_ENGINE_SIM_ASAN) --filter $(call engine_sim_sanitizer_scenarios,$(TEST_ENGINE_SIM_ASAN))
-	$(TSAN_TEST_ENV) $(TEST_ENGINE_SIM_TSAN) --filter $(call engine_sim_sanitizer_scenarios,$(TEST_ENGINE_SIM_TSAN))
 	$(ASAN_TEST_ENV) $(TEST_ANE_FFN_CALIBRATION_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_ANE_FFN_CALIBRATION_TSAN)
+	$(ASAN_TEST_ENV) $(TEST_ANE_FFN_BREAKER_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_SPARSE_ROW_STORE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_SPARSE_ROW_STORE_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_SSD_READERS_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_SSD_READERS_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_ELASTIC_KV_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_ELASTIC_KV_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_SLOT_RECYCLER_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_SLOT_RECYCLER_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_MEMORY_PLAN_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_MEMORY_AUDIT_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_STATUS_ASAN) dev/tests/engine/status_golden.json dev/tests/engine/status_variants_golden.jsonl
 	$(ASAN_TEST_ENV) $(TEST_JSON_WRITER_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_MEMORY_LEDGER_ASAN)
 
-# The Metal tests of the backend, whose host-step runner shares each
-# command's steps with the thread that encodes it (its behaviour tests: its
-# latency tests bound the runner's times on the wall clock, which
-# ThreadSanitizer lengthens), and of the components whose host steps share
-# their state with the engine thread and the SSD readers, the hot block
-# cache, the history stream and the expert store, under ThreadSanitizer on a
-# Mac with a GPU: the engine library and the tests built with it, and their
-# metallibs, in a build of their own (the builds above link no framework),
-# and what it cannot see inside Metal suppressed (metal_tsan_suppressions.txt).
-# check-native-metal runs it.
+test-sanitizers-tsan: $(filter-out $(SANITIZER_TSAN_ALONE),$(filter %-tsan,$(SANITIZER_CONFIG_TARGETS)))
+	$(TSAN_TEST_ENV) $(TEST_SLOT_FILE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_KV_PAGE_TIER_HOST_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_DISK_SPACE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_CACHE_DIRECTORY_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_PERSISTENT_CACHE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_ENGINE_CACHE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_PROTOCOL_TSAN) dev/tests/engine/protocol_golden.txt
+	$(TSAN_TEST_ENV) $(TEST_ENGINE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_RAGGED_SCHEDULER_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_MODEL_BOUNDARY_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_FAKE_MEMORY_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_TIMING_PROFILE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_FD_TRANSPORT_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_NATIVE_LOOP_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_ANE_FFN_CALIBRATION_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_SPARSE_ROW_STORE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_SSD_READERS_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_ELASTIC_KV_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_SLOT_RECYCLER_TSAN)
+
+# A renamed scenario fails the run of the old name, which then runs none.
+ENGINE_SIM_TSAN_APART := sim/testRandomSchedulesWithReleasesEndAsWithoutThem
+test-sanitizers-engine-sim-tsan: test-sanitizers-engine-sim-tsan-apart \
+	test-sanitizers-engine-sim-tsan-rest
+test-sanitizers-engine-sim-tsan-apart: $(TEST_ENGINE_SIM_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_ENGINE_SIM_TSAN) --filter $(ENGINE_SIM_TSAN_APART)
+test-sanitizers-engine-sim-tsan-rest: $(TEST_ENGINE_SIM_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_ENGINE_SIM_TSAN) \
+		--filter $(call engine_sim_sanitizer_scenarios,$(TEST_ENGINE_SIM_TSAN),$(ENGINE_SIM_TSAN_APART))
+
+$(CACHE_PROPERTY_ASAN_TESTS): test-sanitizers-cache-property-asan-%: $(TEST_CACHE_PROPERTY_ASAN)
+	$(ASAN_TEST_ENV) $(TEST_CACHE_PROPERTY_ASAN) $*
+CACHE_PROPERTY_TSAN_TESTS := $(addprefix test-sanitizers-cache-property-tsan-,runs take take-used)
+test-sanitizers-cache-property-tsan: $(CACHE_PROPERTY_TSAN_TESTS)
+$(CACHE_PROPERTY_TSAN_TESTS): test-sanitizers-cache-property-tsan-%: $(TEST_CACHE_PROPERTY_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_CACHE_PROPERTY_TSAN) $*
+
+# The Metal tests of the backend, whose host-step runner shares each command's
+# steps with the thread that encodes it (its behaviour tests: its latency
+# tests bound the runner's times on the wall clock, which ThreadSanitizer
+# lengthens), of the components whose host steps share their state with the
+# engine thread and the SSD readers, the hot block cache, the history stream
+# and the expert store, and of the KV tier, whose SSD readers find a block's
+# extents beside the engine thread's allocations and releases, under
+# ThreadSanitizer on a Mac with a GPU: the engine library and the tests built
+# with it, and their metallibs, in a build of their own (the builds above link
+# no framework), and what it cannot see inside Metal suppressed
+# (metal_tsan_suppressions.txt). check-native-metal runs it.
 METAL_TSAN_BUILD := $(BUILD)/metal-tsan
 METAL_TSAN_CXXFLAGS := $(ENGINE_SANITIZER_CXXFLAGS) -fsanitize=thread
 METAL_TSAN_TEST_ENV := $(TSAN_TEST_ENV):suppressions=dev/tests/engine/metal_tsan_suppressions.txt
@@ -1032,9 +1228,12 @@ test-sanitizers-metal:
 		$(METAL_TSAN_BUILD)/splash.metallib $(METAL_TSAN_BUILD)/host-step.metallib \
 		$(METAL_TSAN_BUILD)/engine-tests/kv-block-cache $(METAL_TSAN_BUILD)/engine-tests/kv-history-stream \
 		$(METAL_TSAN_BUILD)/engine-tests/expert-store $(METAL_TSAN_BUILD)/engine-tests/metal-backend \
+		$(METAL_TSAN_BUILD)/engine-tests/kv-page-tier \
 		$(METAL_TSAN_BUILD)/engine-tests/metal-backend.metallib $(METAL_TSAN_BUILD)/engine-tests/host-step.metallib
 	$(METAL_TSAN_TEST_ENV) $(METAL_TSAN_BUILD)/engine-tests/kv-block-cache $(METAL_TSAN_BUILD)/splash.metallib
 	$(METAL_TSAN_TEST_ENV) $(METAL_TSAN_BUILD)/engine-tests/kv-history-stream $(METAL_TSAN_BUILD)/splash.metallib
 	$(METAL_TSAN_TEST_ENV) $(METAL_TSAN_BUILD)/engine-tests/expert-store $(METAL_TSAN_BUILD)/splash.metallib
+	$(METAL_TSAN_TEST_ENV) $(METAL_TSAN_BUILD)/engine-tests/kv-page-tier \
+		$(METAL_TSAN_BUILD)/engine-tests/metal-backend.metallib
 	$(METAL_TSAN_TEST_ENV) $(METAL_TSAN_BUILD)/engine-tests/metal-backend \
 		$(METAL_TSAN_BUILD)/engine-tests/metal-backend.metallib --filter behaviour/

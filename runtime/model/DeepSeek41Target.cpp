@@ -22,6 +22,14 @@
 namespace splash::model {
 namespace {
 
+// A lane's page table: its block's one page, as DeepSeek-V4.1's KV keeps its
+// windows in its state cells, not in window pages (kv::Layout::blockPages).
+const metal::MetalBuffer &onlyPageTable(const QwenTargetPrefillSequence &sequence) {
+  if (sequence.pageTables.size() != 1)
+    throw std::invalid_argument("a DeepSeek-V4.1 block holds one page, its sequence's page tables another count");
+  return sequence.pageTables.front();
+}
+
 // The most rows of a lane of a decode step, a verify block, and the lanes.
 constexpr uint32_t kVerifyRows = ExecutionLimits::targetVerifyRows;
 constexpr uint32_t kLanes = ExecutionLimits::maximumBatchWidth;
@@ -563,7 +571,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
     if (chunk.decode || chunk.sequences.empty() || chunk.sequences.size() > kLanes || !chunk.rows ||
         chunk.rows > s.rows)
       throw std::invalid_argument("invalid DeepSeek-V4.1 prefill chunk");
-    plans.push_back(operators_.moe(moeShape_, geometry_.moeRouterFormat, chunk.rows));
+    plans.push_back(operators_.moe(moeShape_, geometry_.moeRouterFormat, chunk.rows, ops::StepKind::Prefill));
     ffn[c] = {.input = chunk.buffers.normalized, .residual = zeros_, .output = s.ffnOut, .scratch = chunk.buffers.moe};
     for (uint32_t index = 0; index < chunk.sequences.size(); ++index) {
       const QwenTargetPrefillSequence &sequence = chunk.sequences[index];
@@ -574,7 +582,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
                 .rows = sequence.rows,
                 .committed = static_cast<uint32_t>(sequence.chunk.committed_tokens),
                 .lane = sequence.lane,
-                .pageTable = sequence.pageTable,
+                .pageTable = onlyPageTable(sequence),
                 .stateIn = sequence.auxiliaryIn,
                 .stateOut = sequence.auxiliaryOut,
                 .captures = sequence.stateCaptures};
@@ -698,7 +706,8 @@ void DeepSeek41Target::readAhead(std::span<const QwenTargetPrefillChunk> chunks)
   if (!ahead.empty()) weights_.streamedTable->prefetch(ahead);
 }
 
-void DeepSeek41Target::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request) {
+void DeepSeek41Target::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                                         std::span<const uint32_t>) {
   if (lane >= kLanes) throw std::invalid_argument("invalid DeepSeek-V4.1 verify lane");
   if (request.tokens.size() < position) throw std::logic_error("DeepSeek-V4.1 verify history is shorter than its position");
   const uint32_t prior = d_.engramNgram - 1;
@@ -776,14 +785,14 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
                .rows = stride,
                .committed = committed,
                .lane = lane,
-               .pageTable = sequence.pageTable,
+               .pageTable = onlyPageTable(sequence),
                .stateIn = sequence.auxiliaryIn,
                .verifyRows = s.laneCounts};
     for (uint32_t kind = 0; kind < 2; ++kind)
       lane_.groupPositions[kind] = rowsOf<uint32_t>(s.groupPositions, (lane * 2 + kind) * (s.rows + 1), stride + 1, 1);
     sequences.push_back(lane_);
   }
-  const ops::MoePlan plan = operators_.moe(moeShape_, geometry_.moeRouterFormat, rows);
+  const ops::MoePlan plan = operators_.moe(moeShape_, geometry_.moeRouterFormat, rows, ops::StepKind::Decode);
   const ops::MoeBuffers ffn{.input = chunk.buffers.normalized,
                             .residual = zeros_,
                             .output = s.ffnOut,

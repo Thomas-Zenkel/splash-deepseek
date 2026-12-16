@@ -84,12 +84,16 @@ std::optional<std::filesystem::path> findDSparkGguf(const std::filesystem::path 
 DSparkWeights loadDSparkWeights(metal::MetalBackend &backend, WeightImages &images,
                                 const std::filesystem::path &path, const DSparkLayout &layout) {
   const DeepSeek41Layout &layers = layout.layers;
-  GgufTargetLoader loader(
-      backend, images, {path},
-      [&](const GgufFile &file) {
-        return gguf::planDSparkImages(file, layers, layout.targetLayerCount, layout.markovRank);
-      },
-      layers.layers, "draft/");
+  GgufTargetLoader loader(backend, images, {path},
+                          GgufTargetPlan{layers.layers, 0,
+                                         [&](const GgufFile &file, gguf::PlanOptions) {
+                                           auto planned = gguf::planDSparkImages(file, layers, layout.targetLayerCount,
+                                                                                 layout.markovRank);
+                                           if (planned.size() < uint64_t{layers.layers} + 2)
+                                             throw GgufError("a GGUF's plan holds no head or embedding past its layers");
+                                           return planned;
+                                         },
+                                         "draft/"});
   const MoeExperts experts = openMoeExperts(backend, QwenTargetFiles{std::ref(loader)}, layers);
   const BlockTargetFormat format;
   DSparkWeights result;

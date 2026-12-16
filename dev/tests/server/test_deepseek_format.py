@@ -246,20 +246,26 @@ class DsmlReadingTests(unittest.TestCase):
                 self.assertEqual((content, streamed_text(events)), ("Sure.", "Sure."))
                 self.assertEqual([c["function"]["name"] for c in calls], ["time"])
 
-    def test_a_cut_call_keeps_the_arguments_it_has(self):
+    def test_a_cut_call_is_not_a_call(self):
+        # As in the other layouts: from the end of the function's name on,
+        # nothing of a call is returned or streamed until it closes, which
+        # its invoke's close does.
         text = dsml_calls(("weather", {"city": "Paris", "days": 3}))
-        # From the end of the function's name on.
-        for cut in range(text.index('">\n') + 1, len(text)):
+        close = f"</{DSML} invoke>"
+        closed = text.index(close) + len(close)
+        for cut in range(text.index('">\n') + 1, len(text) + 1):
             with self.subTest(cut=cut):
-                _, calls, _ = project(
+                _, calls, events = project(
                     text[:cut],
                     tool_policy(SCHEMAS),
-                    incomplete=True,
+                    incomplete=cut < len(text),
                     syntax=DEEPSEEK_DSML,
                 )
                 self.assertEqual(
-                    [call["function"]["name"] for call in calls], ["weather"]
+                    [call["function"]["name"] for call in calls],
+                    ["weather"] if cut >= closed else [],
                 )
+                self.assertEqual("tool" in [kind for kind, _ in events], cut >= closed)
 
     def test_an_invoke_that_names_no_function_reads_as_its_text(self):
         # As in Qwen's layout: an invoke without a name, or with one too long
@@ -296,8 +302,12 @@ class DsmlGrammarTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tokenizer = deepseek_tokenizer()
         cls.chat_format = deepseek_format(cls.tokenizer)
+        cls.ready = deepseek_ready(cls.tokenizer)
         cls.factory = constraints.ConstraintFactory(
-            cls.tokenizer, deepseek_ready(cls.tokenizer)
+            constraints.ConstraintFactory.table(
+                cls.tokenizer, cls.chat_format, cls.ready.vocabulary_size
+            ),
+            cls.ready,
         )
 
     def policy(self, choice="auto", parallel=True, strict=False):
@@ -538,7 +548,7 @@ class DsmlToolNameTests(unittest.TestCase):
         # Their markup is or holds < or >, which no tool name holds, and their
         # templates read no namespace from a name.
         for syntax in (QWEN_XML, GLM_ARGS):
-            for markup in (syntax.marker, syntax.name_end):
+            for markup in (syntax.call_marker, syntax.name_end):
                 self.assertTrue({"<", ">"} & set(markup), markup)
             self.assertIsNone(syntax.namespace_separator)
             for name in (f"read{DSML}file", 'bash"x', "a::b::c", "weather"):
@@ -613,11 +623,11 @@ class DeepSeekTokenizerContractTests(unittest.TestCase):
         self.assertEqual(
             (
                 DEEPSEEK.stop_tokens,
-                DEEPSEEK.think_start_id,
+                DEEPSEEK.think_start_ids,
                 DEEPSEEK.think_end_id,
                 DEEPSEEK.call_open_id,
             ),
-            (("<｜end▁of▁sentence｜>",), None, 128822, 128825),
+            (("<｜end▁of▁sentence｜>",), (), 128822, 128825),
         )
         self.assertIs(DEEPSEEK.call_syntax, DEEPSEEK_DSML)
         self.assertTrue(DEEPSEEK.reasoning_switch)
@@ -680,7 +690,7 @@ class DeepSeekPromptTests(unittest.TestCase):
                 self.assertEqual(
                     render_chat_template(
                         tokenizer, data["messages"], options | {"tokenize": False}
-                    ),
+                    )[0],
                     expected,
                 )
                 # As requests render it, their text quoted, the image
@@ -692,7 +702,7 @@ class DeepSeekPromptTests(unittest.TestCase):
                             template_messages(data["messages"], syntax=DEEPSEEK_DSML),
                             TEMPLATE,
                             options,
-                        )
+                        )[0]
                     ),
                     expected,
                 )
@@ -836,7 +846,8 @@ class DeepSeekPromptTests(unittest.TestCase):
                     }
                     if not DEEPSEEK_DSML.refuses_name(name):
                         self.assertIn(
-                            written, render_chat_template(tokenizer, messages, options)
+                            written,
+                            render_chat_template(tokenizer, messages, options)[0],
                         )
                         continue
                     with self.assertRaisesRegex(

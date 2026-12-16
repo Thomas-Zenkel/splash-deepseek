@@ -93,30 +93,49 @@ template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const 
   std::vector<AttentionGeometry> geometries;
   model::forEachFamily([&](const auto &family) {
     const AttentionGeometry geometry = attentionGeometry(family);
-    if (geometry.headDimension != SPLASH_KV_HEAD_DIMENSION) return;
+    if (!family.relativeAttention().empty() || geometry.headDimension != SPLASH_KV_HEAD_DIMENSION) return;
     if (std::find(geometries.begin(), geometries.end(), geometry) == geometries.end())
       geometries.push_back(geometry);
   });
   return geometries;
 }
 
+// The KV formats the families of an attention geometry take
+// (QwenTargetDimensions::kvFormats), in kv::kFormatFacts' order: INT8 and
+// BF16 for every geometry, NVFP4 for Qwen4-35B-A3B's.
+[[nodiscard]] inline std::vector<kv::Format> familyKvFormats(const AttentionGeometry &geometry) {
+  kv::Formats formats = 0;
+  model::forEachFamily([&](const auto &family) {
+    if (family.relativeAttention().empty() && attentionGeometry(family) == geometry) formats |= family.kvFormats;
+  });
+  std::vector<kv::Format> result;
+  for (const kv::FormatFacts &facts : kv::kFormatFacts)
+    if (formats & kv::formatBit(facts.format)) result.push_back(facts.format);
+  return result;
+}
+
 // The norms the families that `runs` takes store, as ops::NormWeights::float32
-// values: bf16 first where one of them loads safetensors, whose MLX
-// checkpoints store bf16 norms, then F32, as every family's GGUFs store them.
-// The kernels of a shape that only GGUF-only families run (Qwen3.8-Flash-Next's
-// and Flint's) are compiled for F32 norms alone.
+// values: bf16 first where one of them loads an MLX checkpoint whose images
+// keep its bf16 norms (a family whose kernels do not read F32 norms alone,
+// float32NormsOnly), then F32, as every family's GGUFs store them.
+// The kernels of a shape that only families of F32 norms run
+// (Qwen3.8-Flash-Next's, and Flint's) are compiled for F32 norms alone.
 template <class Runs> [[nodiscard]] std::vector<bool> normsOfFamilies(Runs runs) {
   bool bfloat16 = false;
-  model::forEachFamily([&](const auto &family) { bfloat16 = bfloat16 || (family.loadsSafetensors && runs(family)); });
+  model::forEachFamily([&](const auto &family) {
+    if (runs(family)) bfloat16 = bfloat16 || !family.float32NormsOnly;
+  });
   return bfloat16 ? std::vector<bool>{false, true} : std::vector<bool>{true};
 }
 // The norms the families of a GDN shape store.
 [[nodiscard]] inline std::vector<bool> familyNorms(const ops::GdnShape &shape) {
   return normsOfFamilies([&](const auto &family) { return family.gdnLayerCount() && gdnShape(family) == shape; });
 }
-// The norms the families of an attention geometry store.
+// The norms the families of an attention geometry store, of those whose
+// layers attend through the shared attention.
 [[nodiscard]] inline std::vector<bool> familyNorms(const AttentionGeometry &geometry) {
-  return normsOfFamilies([&](const auto &family) { return attentionGeometry(family) == geometry; });
+  return normsOfFamilies(
+      [&](const auto &family) { return family.relativeAttention().empty() && attentionGeometry(family) == geometry; });
 }
 
 } // namespace splash::test

@@ -4,10 +4,11 @@
 #include "DFlashDraft.hpp"
 #include "DSpark.hpp"
 #include "ExpertChunkLayout.hpp"
+#include "GgufImage.hpp"
 #include "ModelDescriptor.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
-#include "QwenVision.hpp"
+#include "VisionLoader.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/ExecutionPlans.hpp"
 
@@ -33,8 +34,8 @@ class QwenStateStorage;
 class SsdReaders;
 class VisionLoader;
 
-using TargetWeights =
-    std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights, DeepSeek41Weights>;
+using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights,
+                                   Inkling2LoopWeights, DeepSeek41Weights>;
 
 // How a model loads beside its descriptor: with streamedTableBytes, the rows
 // of a table the target's GGUF holds (model/ModelSizing.hpp) stream from its
@@ -46,13 +47,21 @@ using TargetWeights =
 // slots, the share the model's plan sets (model/ExpertStore.hpp,
 // ExpertStoreOptions, --expert-memory). Other models load as without them.
 // Streamed weights read on `readers`, the engine's one pool of SSD readers,
-// which KV reads share.
+// which KV reads share. The target's 16-bit projections load as `weights`
+// says (gguf::float16Planes, --weights). A streamed table reads its rows as
+// tableFileCache asks of its format on this Mac (tableFileCacheOf,
+// SparseRowStoreOptions::fileCache, --ple-file-cache).
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
+  TableFileCache tableFileCache = TableFileCache::Auto;
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
+  // Whether the store's streamed layouts share uniform slots
+  // (ExpertStoreOptions::uniformSlots).
+  bool expertUniformSlots = false;
   std::shared_ptr<SsdReaders> readers;
+  gguf::Float16Weights weights = gguf::Float16Weights::Published;
 };
 
 struct LoadedModel final {
@@ -64,7 +73,7 @@ struct LoadedModel final {
   // DSpark's in dspark (DFlashDraftLayout::kind).
   DFlashDraftWeights draft;
   std::optional<DSparkWeights> dspark;
-  QwenVisionWeights vision;
+  VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
 
   [[nodiscard]] const std::string &name() const noexcept {
@@ -137,9 +146,17 @@ struct RuntimeContext final {
   // What a start keeps of the step costs its decode warmups measure on this
   // Mac (Runtime::warmupDecodeBatch, StepCosts::text): the line a lane
   // count's were remembered as, if any, which the runtime reads when it is
-  // made, and remembering one; neither where every start measures them.
+  // made, remembering one and forgetting one; none where every start
+  // measures them.
   std::function<std::optional<std::string>(uint32_t lanes)> recallStepCosts{};
   std::function<void(uint32_t lanes, std::string_view line)> rememberStepCosts{};
+  std::function<void(uint32_t lanes)> forgetStepCosts{};
+  // The lanes its arenas hold, the most requests it runs at once, as its
+  // start chose them (QwenTargetGeometry::lanes).
+  uint32_t lanes = ExecutionLimits::defaultLanes;
+  // Whether its context may reach sharded selection, as its start's plan
+  // holds it (QwenTargetGeometry::shardedSelection).
+  bool shardedSelection = true;
 };
 
 // What the step costs a start's decode warmups measure follow
@@ -167,8 +184,8 @@ void requireCompatibleModel(const LoadedModel &model);
                                                              const ModelDescriptor &descriptor);
 // The vision role written by `loader`; empty weights for a model without
 // vision (no loader).
-[[nodiscard]] QwenVisionWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
-                                                  const VisionLoader *loader);
+[[nodiscard]] VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
+                                                   const VisionLoader *loader);
 
 // Production loading is selected by the validated descriptor. There
 // is one shared engine and DFlash controller; only model execution differs.
@@ -186,14 +203,16 @@ loadModel(metal::MetalBackend &backend,
 // to too (Flash-Next Q2_0's largest, 743 MiB, of an M5 Max's 21 GiB); with
 // `streamedTableBytes`, its table streams through a row cache of that many
 // bytes on `readers`, as its whole image may exceed that buffer (Flash-Next's
-// 27,466 MiB). With `operators`, a draft that keeps scratch of its own
-// (DSpark's) reads its images so too, and the geometry holds that scratch
+// 27,466 MiB). Its 16-bit projections plan as `weights` says. With
+// `operators`, a draft that keeps scratch of its own (DSpark's) reads its
+// images so too, and the geometry holds that scratch
 // (QwenTargetGeometry::draftScratchBytes).
 [[nodiscard]] QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend,
                                                        const std::filesystem::path &root,
                                                        const ModelDescriptor &descriptor,
                                                        uint64_t streamedTableBytes,
                                                        std::shared_ptr<SsdReaders> readers,
+                                                       gguf::Float16Weights weights,
                                                        const ops::ExecutionPlans *operators = nullptr);
 
 // The FFN layers of a target whose every layer's FFN is dense (denseFfn),
@@ -221,18 +240,24 @@ struct StreamedParts final {
   [[nodiscard]] static StreamedParts loaded(const LoadedModel &model, bool kv = false) noexcept;
 };
 // The lane state and arenas of `model`'s geometry with `parts` streaming,
-// whatever streams of it as it loaded.
+// whatever streams of it as it loaded, of a runtime of `lanes` lanes
+// (QwenTargetGeometry::lanes), with sharded selection's scratch where
+// `shardedSelection` (ModelMemoryPlan::plannedWithShardedSelection; the
+// engine's plan takes it in later, ModelMemoryPlan::holdShardedSelection).
 [[nodiscard]] ModelMemoryPlan
 plannedRuntimeMemory(const LoadedModel &model,
                      const ops::ExecutionPlans &operators,
-                     kv::Format kvFormat, ops::GdnStateFormat stateFormat, StreamedParts parts);
+                     kv::Format kvFormat, ops::GdnStateFormat stateFormat, StreamedParts parts,
+                     uint32_t lanes = ExecutionLimits::defaultLanes, bool shardedSelection = true);
 // Those of a model of `descriptor` whose target's files give `target`
 // (plannedTargetGeometry) with `parts` streaming, before it loads: they plan
 // the stores of every part that may stream (engine::planStreamedMemory).
 [[nodiscard]] ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor,
                                                    const QwenTargetGeometry &target,
                                                    const ops::ExecutionPlans &operators, kv::Format kvFormat,
-                                                   ops::GdnStateFormat stateFormat, StreamedParts parts);
+                                                   ops::GdnStateFormat stateFormat, StreamedParts parts,
+                                                   uint32_t lanes = ExecutionLimits::defaultLanes,
+                                                   bool shardedSelection = true);
 [[nodiscard]] std::unique_ptr<RuntimeModel>
 createRuntime(RuntimeContext context);
 

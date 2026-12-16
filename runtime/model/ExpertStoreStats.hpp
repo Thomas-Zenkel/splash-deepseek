@@ -22,11 +22,14 @@ struct ExpertStoreStats final {
   uint64_t liveBytes = 0;
   uint64_t capChunks = 0;
   uint64_t chunks = 0;
-  uint64_t arenaBytes = 0; // the live chunks'
+  uint64_t arenaBytes = 0; // the live chunks of every size
   uint64_t stagingBytes = 0;
   uint64_t slots = 0;    // the live chunks'
   uint64_t experts = 0;  // every block's routed experts
   uint64_t resident = 0; // slots holding an expert
+  // Each streamed size's bytes a slot, one expert's planes; the store sizes
+  // each at one share of its experts, its chunks' regions whole.
+  std::vector<uint64_t> slotBytes;
   // The chunks given back while memory was short, and taken back after.
   uint64_t shrinks = 0;
   uint64_t regrows = 0;
@@ -35,7 +38,7 @@ struct ExpertStoreStats final {
   // a failed load.
   uint64_t releaseUnitBytes = 0;
   uint64_t growUnitBytes = 0;
-  // The bytes of every chunk above the floor, in the order
+  // The bytes of every chunk above the floors, in the order
   // releaseAboveFloor() gives them back (the first is releaseUnitBytes).
   std::vector<uint64_t> releaseUnits;
   // Per use (uses[0] a prompt's loads, uses[1] a decode step's, whose steps

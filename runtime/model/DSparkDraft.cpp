@@ -128,7 +128,8 @@ void layoutScratch(const DSparkWeights &weights, const ops::Projection &head, co
   s.ffnOut = allocate(r * hidden * 2, "dspark/ffn-out");
   s.blocks = allocate(uint64_t{kLanes} * sizeof(SplashLaneRows), "dspark/blocks");
   s.frequencies = allocate(uint64_t{layout.rotaryPairs} * 4, "dspark/rope");
-  const ops::MoeWorkspace workspace = operators.moeWorkspace(moeShape, moeRouterFormat, kLanes * kLaneRows);
+  const ops::MoeWorkspace workspace =
+      operators.moeWorkspace(moeShape, moeRouterFormat, kLanes * kLaneRows, ops::StepKind::Decode);
   for (const ops::MoeScratchField &field : ops::kMoeScratchFields)
     s.moe.*field.buffer = allocate(workspace.*field.bytes, field.name);
   s.markov = allocate(uint64_t{kLanes} * weights.layout.markovRank * 2, "dspark/markov");
@@ -352,7 +353,7 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
       counts[row] = filled + block;
     }
   }
-  const ops::MoePlan plan = operators_.moe(moeShape_, moeRouterFormat_, rows);
+  const ops::MoePlan plan = operators_.moe(moeShape_, moeRouterFormat_, rows, ops::StepKind::Decode);
   const ops::MoeBuffers ffn{
       .input = s.x, .residual = s.zeros, .output = s.ffnOut, .scratch = s.moe, .lanes = lanes, .laneRows = s.blocks};
   const float scale = 1.0F / std::sqrt(float(kLatent));

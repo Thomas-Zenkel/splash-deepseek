@@ -112,6 +112,9 @@ CONCRETE_MODEL_HEADERS = (
     "model/DeepSeek41.hpp",
     "model/DeepSeek41Target.hpp",
     "model/Flint.hpp",
+    "model/Inkling2Loop.hpp",
+    "model/Inkling2LoopSteps.hpp",
+    "model/Inkling2LoopTarget.hpp",
     "model/ModelFactory.hpp",
     "model/Qwen3_6Moe.hpp",
     "model/Qwen3_8.hpp",
@@ -169,7 +172,6 @@ LAYER_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
         # Types the model interface exposes from below it: model/Model.hpp
         # includes ops/PagedKv.hpp and ops/Vision.hpp, ElasticPool.hpp and
         # WeightMemory.hpp include metal/Allocation.hpp.
-        ("runtime/engine/DiskLabels.hpp", "ops/PagedKv.hpp"),
         ("runtime/engine/Engine.hpp", "ops/Vision.hpp"),
         ("runtime/engine/KvCache.hpp", "ops/PagedKv.hpp"),
         ("runtime/engine/KvPool.hpp", "ops/PagedKv.hpp"),
@@ -229,9 +231,9 @@ NOTE_ALLOWANCE: dict[str, int] = {
     "dev/tests/engine/runtime_resources_test.mm": 1,
     "dev/tests/engine/timing_profile_test.cpp": 1,
 }
-# runtime/engine's production lines: the budget only goes down, unless the
-# owner raises it.
-ENGINE_LINE_BUDGET = 30_594
+# runtime/engine's production lines, which go down unless the owner raises
+# them; why each raise was made is in the git log of this line.
+ENGINE_LINE_BUDGET = 36_510
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

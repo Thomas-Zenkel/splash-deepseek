@@ -94,11 +94,16 @@ StatusInputs representativeStatus() {
   engine.maximumContextTokens = 102400;
   require(memoryPlan.maximumContextTokens() > engine.maximumContextTokens,
           "context regression needs a model capacity larger than the limit");
-  engine.submitted = 3;
+  engine.submitted = 4;
   engine.completed = 2;
+  engine.timedOut = 1;
+  engine.pixelsRequested = 1;
   engine.cacheHits = 1;
   engine.coldMisses = 2;
   engine.reusedTokens = 64;
+  engine.promptTokens = 256;
+  engine.reusedDiskTokens = 32;
+  engine.reuseEnds = {2, 1, 0, 0};
   engine.deduplicatedKvTokens = 96;
   engine.junctionMaterializations = 1;
   engine.checkpointPublications = 3;
@@ -147,6 +152,7 @@ StatusInputs representativeStatus() {
                              .lazyJunctions = 1};
   engine.resources.activeRequests = 1;
   engine.resources.kvTier.restores = 3;
+  engine.resources.kvTier.quotaGivenUp = {0, 4, 1, 3, 0};
   engine.resources.kvTier.readBytes = 12345;
   engine.resources.kvTier.writtenBytes = 67890;
   engine.resources.kvTier.writeRate = {.hourBytes = 16384, .dayBytes = 65536};
@@ -161,10 +167,13 @@ StatusInputs representativeStatus() {
   engine.resources.kvTier.copies = 64;
   engine.resources.adoption = {2, 96, 4096, 1};
   engine.writeBehind = {1, 5, 3, 0};
-  // Sliding windows that trim, and a target whose KV can spill: a request
-  // spilled, one converted and one's output was bounded.
-  engine.resources.window = engine::KvWindowSnapshot{
-      .windowPages = 16, .trim = true, .pinnedBlocks = 4, .trimmedPages = 12, .upgrades = 1, .refusedStates = 1};
+  // A GPU share of 60%, whose waits held commands back 1.2 s in all.
+  engine.gpuSharePercent = 60;
+  engine.pausedMilliseconds = 1234.5;
+  // Sliding windows, and a target whose KV can spill: a request spilled,
+  // one converted and one's output was bounded.
+  engine.resources.window =
+      engine::KvWindowSnapshot{.windowPages = 16, .pinnedBlocks = 4, .windowUnits = 6, .upgrades = 1, .refusedStates = 2};
   engine.spill = {.spill = 1, .resident = 2, .converted = 1, .bounded = 1};
   // Prefill ran six units, three of them beside decoders; a command ran in
   // passes and a superseding plan abandoned it between them; one plan was
@@ -289,6 +298,7 @@ StatusInputs representativeStatus() {
                                   .slots = 3072,
                                   .experts = 10240,
                                   .resident = 3000,
+                                  .slotBytes = {262'144},
                                   .shrinks = 2,
                                   .regrows = 1};
   experts.uses[1] = {
@@ -392,6 +402,16 @@ void testCleanRuntimeStatus(const char *goldenPath) {
   require(bf16Status.find("\"format\":\"bf16\"") != std::string::npos &&
               bf16Status.find("\"scale_type\":\"none\"") != std::string::npos,
           "BF16 cache identity advertised INT8 storage");
+  // Qwen4-35B-A3B's NVFP4 pages: its storage, quantization and E4M3 scales;
+  // INT8's and BF16's documents as they were (the golden, above).
+  StatusInputs nvfp4 = status;
+  nvfp4.identity.kvLayout =
+      kv::Layout{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
+  const std::string nvfp4Status = nvfp4.json();
+  require(nvfp4Status.find("\"dtype\":\"e2m1_e4m3_scale_per_16_k_token_major_v_token_major\"") != std::string::npos &&
+              nvfp4Status.find("\"format\":\"nvfp4\",\"quantization\":\"e2m1_block16\",\"scale_type\":\"float8_e4m3\","
+                               "\"key_layout\":\"token_major\",\"value_layout\":\"token_major\"") != std::string::npos,
+          "NVFP4 cache identity advertised another storage");
   // YaRN's factor, to the digits that read back as it, as a context of a
   // million tokens takes it, and its original window, which every key went
   // through; the rest of the document keeps its precision.
@@ -411,6 +431,15 @@ void testCleanRuntimeStatus(const char *goldenPath) {
                   std::string::npos &&
               tokenMajorStatus.find("\"value_layout\":\"token_major\"") != std::string::npos,
           "token-major values were reported dimension-major");
+  // The precision options a start ran at besides the KV format, which every
+  // cached page and state was computed at (--cached-states, --activations).
+  StatusInputs exact = status;
+  exact.identity.cachedStates = "exact";
+  exact.identity.activations = ops::Int8Activations::Off;
+  const std::string exactStatus = exact.json();
+  require(json.find("\"cached_states\":\"int8\",\"activations\":\"auto\"") != std::string::npos &&
+              exactStatus.find("\"cached_states\":\"exact\",\"activations\":\"bf16\"") != std::string::npos,
+          "the cache identity did not report the cached states' storage and the activations a start ran at");
 
   StatusInputs unmeasuredInputs = status;
   unmeasuredInputs.sample.telemetry = {};
@@ -429,8 +458,8 @@ void testCleanRuntimeStatus(const char *goldenPath) {
 // Whole documents for the branches the representative one leaves out. A
 // spilling target: the plan's kv_spill, readers not yet built, a Spill
 // request, the Neural Engine split serving, SSD writes closed and two warmup
-// steps memory-limited. A resident target with windows: the plan's kv_window,
-// no kv_spill or kv.window, no host telemetry, the idle release off, the
+// steps memory-limited. A resident target with windows: no kv_spill or
+// kv.window, no host telemetry, the idle release off, the
 // split off, the streamed stores absent, SSD writes open, Metal failed with a
 // reason that needs escaping after it created two pipelines while serving,
 // YaRN, BF16 token-major KV, no requests, no ledger accounts and one warmup
@@ -484,6 +513,9 @@ std::vector<std::pair<const char *, StatusInputs>> statusVariants() {
   resident.sample.streamedTable.reset();
   resident.sample.streamedExperts.reset();
   resident.sample.engine.resources.kvTier.writesGated = engine::DiskWritesGate::No;
+  // An SSD cache the start asked for that its volume left off says why.
+  resident.sample.engine.resources.kvTier.offReason =
+      "1.3 GiB available on /System/Volumes/Data is too little beyond the 10.0 GiB it keeps free";
   resident.sample.metalHealthy = false;
   resident.sample.metalFailureReason = "command buffer \"decode\" failed:\n\tGPU timeout";
   resident.sample.pipelinesCreatedWhileServing = 2;
@@ -659,13 +691,14 @@ void testMemoryPressureTelemetry() {
 void testResourceWaitDiagnostics() {
   ResourceWaitSnapshot wait{.memory = 2, .concurrency = 1, .heldBehindRefusal = 4,
                             .restoring = 1, .suspended = 1,
-                            .oldestWaitMilliseconds = 1250.0, .draining = true};
+                            .oldestWaitMilliseconds = 1250.0, .stalledWaitMilliseconds = 250.0,
+                            .draining = true};
   const auto memoryPlan = plan();
   const std::string json = statusOf(memoryPlan, {.resourceWait = wait});
   require(json.find("\"admission\":{\"waiting\":3,\"waiting_memory\":2,"
                     "\"waiting_concurrency\":1,\"held_behind_refusal\":4,\"restoring\":1,"
                     "\"suspended\":1,\"draining\":true,"
-                    "\"oldest_wait_ms\":1250},\"loop\":{\"max_tick_ms\":0,\"stall_budget_ms\":30000,") !=
+                    "\"oldest_wait_ms\":1250,\"stalled_wait_ms\":250},\"loop\":{\"max_tick_ms\":0,\"stall_budget_ms\":30000,") !=
               std::string::npos,
           "resource wait summary is missing or inaccurate");
   const std::string ticked = statusOf(memoryPlan, {.resourceWait = wait, .loopMaxTickMilliseconds = 1843.25});
@@ -735,6 +768,7 @@ void testStreamedExpertsStatus() {
                                   .slots = 8192,
                                   .experts = 25088,
                                   .resident = 8000,
+                                  .slotBytes = {2'097'152, 1'048'576},
                                   .shrinks = 2,
                                   .regrows = 1};
   experts.uses[1] = {.loads = 480,
@@ -755,7 +789,7 @@ void testStreamedExpertsStatus() {
               "\"streamed_experts\":{\"cap_bytes\":18602770432,\"floor_bytes\":15837691904,\"chunks\":3,"
               "\"cap_chunks\":4,\"shrinks\":2,\"regrows\":1,\"arena_bytes\":17179869184,"
               "\"staging_bytes\":452984832,\"slots\":8192,"
-              "\"experts\":25088,\"resident\":8000,\"prefill\":{\"loads\":0,\"routed\":0,\"read\":0,\"prefetched\":0,"
+              "\"experts\":25088,\"resident\":8000,\"slot_bytes\":[2097152,1048576],\"prefill\":{\"loads\":0,\"routed\":0,\"read\":0,\"prefetched\":0,"
               "\"read_ahead\":0,\"hit_rate\":0,\"read_bytes\":0,\"host_steps\":{\"pickup_ms\":" +
               none + ",\"work_ms\":" + none + ",\"resume_ms\":" + none +
               "}},"
@@ -766,6 +800,10 @@ void testStreamedExpertsStatus() {
               "\"total\":240,\"samples\":500},\"resume_ms\":{\"p50\":0.128,\"p95\":0.128,\"p99\":16.384,"
               "\"max\":12.5,\"total\":48.5,\"samples\":500}}},\"failure\":\"injected\"}") != std::string::npos,
           "streamed experts' status differs");
+  // Both uses' reads count among the weights' reads beside the SSD cache's.
+  experts.uses[0].readBytes = 27000;
+  require(status(experts).find("\"weights_read_bytes\":1973027000,") != std::string::npos,
+          "the streamed experts' reads are not the disk's weights_read_bytes");
 }
 
 // A target whose KV can spill reports what spilling does under kv_spill,
@@ -877,34 +915,35 @@ void testKvSpillStatus() {
       "\"p95\":262.144,\"p99\":262.144,\"max\":250,\"total\":5000,\"samples\":24},\"wait_ms\":" +
       none + "}}";
   require(json.find(expected) != std::string::npos, "the spilling target's kv_spill differs:\n" + json);
+  // The spilled K/V the block cache and the history stream read is part of the SSD cache's reads.
+  require(json.find("\"spilled_kv_read_bytes\":25270000000,") != std::string::npos,
+          "the spilled K/V reads are not the disk's spilled_kv_read_bytes:\n" + json);
 }
 
 // A windowed target's KV reports its window under kv.window: the pages a
-// window keeps Full, whether the pages past every window give up their
-// windowed layers' K/V, the pool's Full and Slim pages in use and the Slim
-// pages' bytes, the blocks states' tails pin, and the pages trimmed, the
-// blocks that took the page of a writer that computed them again and the
-// states refused a tail that was not Full. Another target reports none. An
-// added field: the schema version stays.
+// row's window and a state's tail read, the blocks states' tails hold, and
+// the blocks that took the page of a writer that computed them again.
+// Another target reports none.
 void testKvWindowStatus() {
   engine::EngineSnapshot engine;
   engine.resources.pool = {.pagesAllocated = 1024, .pagesFree = 124, .pagesActive = 300, .pagesPrefix = 700};
-  engine.resources.pool.slim = {.pagesAllocated = 768, .pagesFree = 68, .allocatedBytes = 768 * 473'088ULL};
   const auto status = [&] {
     return statusOf(plan(), {.engine = engine});
   };
   require(status().find("\"window_pages\"") == std::string::npos, "a target without a window reported one");
-  engine.resources.window = engine::KvWindowSnapshot{
-      .windowPages = 16, .trim = true, .pinnedBlocks = 48, .trimmedPages = 9000, .upgrades = 3, .refusedStates = 1};
-  require(status().find("\"window\":{\"window_pages\":16,\"trim\":true,\"full_pages\":200,\"slim_pages\":700,"
-                        "\"slim_bytes\":363331584,\"pinned_blocks\":48,\"trimmed_pages\":9000,\"upgrades\":3,"
-                        "\"refused_states\":1}") != std::string::npos,
+  engine.resources.window =
+      engine::KvWindowSnapshot{.windowPages = 16, .pinnedBlocks = 48, .windowUnits = 52, .upgrades = 3, .refusedStates = 1};
+  require(status().find("\"window\":{\"window_pages\":16,\"pinned_blocks\":48,\"window_units\":52,\"upgrades\":3,"
+                        "\"refused_states\":1}") !=
+              std::string::npos,
           "a windowed target's kv.window differs:\n" + status());
 }
 
 // A streamed table's store (--ple-memory): null without one; with one its
-// memory, per use its stages, rows, hit rate and stage latencies, its reads,
-// prefetches and failure. An added field: the schema version stays.
+// memory, per use its stages, rows, hit rate, stages and rows read through
+// the file cache and stage latencies, its reads, prefetches, the spans it
+// reads through the file cache (null without them) and failure. An added
+// field: the schema version stays.
 void testStreamedTableStatus() {
   const auto memoryPlan = plan();
   const auto status = [&](const std::optional<model::SparseRowStats> &table) {
@@ -918,25 +957,32 @@ void testStreamedTableStatus() {
   table.cacheBytes = 2147483648;
   table.cacheCapacityRows = 18000000;
   table.cachedRows = 1200;
-  table.uses[1] = {10, 1280, 1000, 750, 250, {10, 12.5, 3.25, 1.024, 2.048, 4.096}};
+  table.uses[1] = {10, 1280, 1000, 750, 250, {10, 12.5, 3.25, 1.024, 2.048, 4.096}, 8, 6, 190};
   table.readBytes = 22500;
   table.prefetchRequestedRows = 32768;
   table.prefetchReadRows = 30000;
   table.poisoned = true;
   table.failure = "injected";
+  require(status(table).find("\"prefetch_dropped_rows\":0,\"file_cache\":null,\"poisoned\":true,") !=
+              std::string::npos,
+          "a streamed table that reads nothing through the file cache does not report null for it");
+  table.fileCache = model::CachedSpansStats{.bytes = 1279262720, .cached = true, .samples = 42, .drops = 1};
   const std::string json = status(table);
   require(json.find("\"streamed_table\":{\"table\":\"per_layer_token_embd.weight\",\"table_bytes\":28800138240,"
                     "\"cache_bytes\":2147483648,\"cache_capacity_rows\":18000000,\"cached_rows\":1200,"
                     "\"evictions\":0,\"prefill\":{\"stages\":0,") != std::string::npos &&
               json.find("\"decode\":{\"stages\":10,\"requested_rows\":1280,\"unique_rows\":1000,"
-                        "\"hit_rows\":750,\"read_rows\":250,\"hit_rate\":0.75,\"stage_ms\":{\"p50\":1.024,"
+                        "\"hit_rows\":750,\"read_rows\":250,\"hit_rate\":0.75,\"read_stages\":8,"
+                        "\"cached_stages\":6,\"cached_read_rows\":190,\"stage_ms\":{\"p50\":1.024,"
                         "\"p95\":2.048,\"p99\":4.096,\"max\":3.25,\"total\":12.5,\"samples\":10}}") !=
                   std::string::npos &&
               json.find("\"read_errors\":0,\"read_ms\":{\"p50\":0,\"p95\":0,\"p99\":0,\"max\":0,\"total\":0,"
                         "\"samples\":0},\"prefetch_requested_rows\":32768,") != std::string::npos &&
-              json.find("\"prefetch_read_rows\":30000,\"prefetch_dropped_rows\":0,\"poisoned\":true,"
+              json.find("\"prefetch_read_rows\":30000,\"prefetch_dropped_rows\":0,\"file_cache\":{\"bytes\":"
+                        "1279262720,\"cached\":true,\"samples\":42,\"drops\":1},\"poisoned\":true,"
                         "\"failure\":\"injected\"}") != std::string::npos &&
-              json.find("\"schema_version\":8,") != std::string::npos,
+              json.find("\"schema_version\":8,") != std::string::npos &&
+              json.find("\"weights_read_bytes\":22500,") != std::string::npos,
           "the streamed table's status is missing or inaccurate");
 }
 

@@ -126,8 +126,9 @@ void writeLatency(json::Writer &w, const model::LatencyStats &latency) {
 }
 
 // A streamed table's store (--ple-memory), or null: its memory, its cache,
-// per use (prefill, decode) its stages, rows and stage latencies, its reads
-// and prefetches, and whether a failure poisoned it.
+// per use (prefill, decode) its stages, rows and stage latencies and those
+// read through the file cache, its reads and prefetches, its file cache
+// (--ple-file-cache on or auto, else null), and whether a failure poisoned it.
 void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowStats> &table) {
   if (!table) {
     w.null();
@@ -149,7 +150,9 @@ void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowSta
             .field("hit_rows", counters.hitRows)
             .field("read_rows", counters.readRows)
             .field("hit_rate",
-                   counters.uniqueRows ? double(counters.hitRows) / double(counters.uniqueRows) : 0.0);
+                   counters.uniqueRows ? double(counters.hitRows) / double(counters.uniqueRows) : 0.0)
+            .field("read_stages", counters.readStages).field("cached_stages", counters.cachedStages)
+            .field("cached_read_rows", counters.cachedReadRows);
         w.key("stage_ms");
         writeLatency(w, counters.stage);
       });
@@ -162,8 +165,15 @@ void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowSta
     w.field("prefetch_requested_rows", table->prefetchRequestedRows)
         .field("prefetch_read_rows", table->prefetchReadRows)
         .field("prefetch_dropped_rows", table->prefetchDroppedRows)
-        .field("poisoned", table->poisoned)
-        .field("failure", table->failure);
+        .key("file_cache");
+    if (const std::optional<model::CachedSpansStats> &spans = table->fileCache)
+      w.object([&] {
+        w.field("bytes", spans->bytes).field("cached", spans->cached);
+        w.field("samples", spans->samples).field("drops", spans->drops);
+      });
+    else
+      w.null();
+    w.field("poisoned", table->poisoned).field("failure", table->failure);
   });
 }
 
@@ -207,6 +217,7 @@ void writeStreamedExperts(json::Writer &w, const std::optional<model::ExpertStor
         .field("slots", experts->slots)
         .field("experts", experts->experts)
         .field("resident", experts->resident);
+    w.array("slot_bytes", [&] { for (const uint64_t bytes : experts->slotBytes) w.value(bytes); });
     for (size_t use = 0; use < std::size(kStreamedUses); ++use) {
       const model::ExpertStoreStats::Use &counters = experts->uses[use];
       w.object(kStreamedUses[use], [&] {
@@ -226,23 +237,14 @@ void writeStreamedExperts(json::Writer &w, const std::optional<model::ExpertStor
   });
 }
 
-// A windowed layout's KV (kv.window): the pages a window and a state's tail
-// keep Full, whether pages past every window give up their windowed layers'
-// K/V, the pool's pages of each form in use, the blocks states' tails pin,
-// and the pages trimmed, the blocks that took the page of a writer that
-// computed them again and the states refused a tail that was not Full
-// (Cache::snapshot).
-void writeKvWindow(json::Writer &w, const KvWindowSnapshot &window, const KvPoolSnapshot &pool) {
-  const uint32_t slim = pool.slim.pagesAllocated - pool.slim.pagesFree;
-  const uint32_t used = pool.pagesAllocated - pool.pagesFree;
+// A windowed layout's KV (kv.window): the pages a row's window and a
+// state's tail read, the blocks states' tails hold, and the blocks that took
+// the page of a writer that computed them again (Cache::snapshot).
+void writeKvWindow(json::Writer &w, const KvWindowSnapshot &window) {
   w.object([&] {
     w.field("window_pages", window.windowPages)
-        .field("trim", window.trim)
-        .field("full_pages", used - slim)
-        .field("slim_pages", slim)
-        .field("slim_bytes", pool.slim.allocatedBytes)
         .field("pinned_blocks", window.pinnedBlocks)
-        .field("trimmed_pages", window.trimmedPages)
+        .field("window_units", window.windowUnits)
         .field("upgrades", window.upgrades)
         .field("refused_states", window.refusedStates);
   });
@@ -425,20 +427,23 @@ void writeMemoryGovernor(json::Writer &w, const MemoryGovernorSnapshot &governor
 
 void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIdentity) {
   const kv::Format kvFormat = cacheIdentity.kvLayout.format;
+  const kv::FormatFacts *facts = kv::formatFacts(kvFormat);
   w.object([&] {
     w.object("cache", [&] {
       w.field("loaded_model_layout_sha256", cacheIdentity.modelLayoutSha256)
           .field("build_id", cacheIdentity.buildId)
           .field("dtype", kv::storageFormatName(kvFormat, cacheIdentity.kvLayout.valuesTokenMajor))
           .field("block_tokens", kv::kPageTokens)
+          .field("cached_states", cacheIdentity.cachedStates)
+          .field("activations", cacheIdentity.activations == ops::Int8Activations::On ? "auto" : "bf16")
           .key("rope_scaling");
       writeRopeScaling(w, cacheIdentity.ropeScaling);
     });
     w.object("kv", [&] {
       w.field("target_model_sha256", cacheIdentity.targetModelSha256)
           .field("format", kv::formatName(kvFormat))
-          .field("quantization", kvFormat == kv::Format::Int8 ? "symmetric_int8" : "none")
-          .field("scale_type", kvFormat == kv::Format::Int8 ? "float32" : "none")
+          .field("quantization", facts ? facts->quantization : "none")
+          .field("scale_type", facts ? facts->scaleType : "none")
           .field("key_layout", "token_major")
           .field("value_layout", cacheIdentity.kvLayout.valuesTokenMajor ? "token_major" : "dimension_major");
     });
@@ -466,7 +471,7 @@ void writeKv(json::Writer &w, const CacheSnapshot &resources) {
         .field("extent_compact_max_ms", resources.extentCompactMaxMilliseconds);
     if (resources.window) {
       w.key("window");
-      writeKvWindow(w, *resources.window, pool);
+      writeKvWindow(w, *resources.window);
     }
   });
 }
@@ -501,9 +506,18 @@ void writeState(json::Writer &w, const CacheSnapshot &resources, const model::Mo
   });
 }
 
-void writeDisk(json::Writer &w, const engine::EngineSnapshot &core) {
+// Of the SSD cache's reads, spilled K/V's; and the streamed weights' reads,
+// which read_bytes does not count: 29 GB in a 50,842-token prompt of
+// Qwen3.6-35B-A3B on a 16 GB M4, where read_bytes stayed 0.
+void writeDisk(json::Writer &w, const engine::EngineSnapshot &core, const StatusSample &sample) {
   const CacheSnapshot &resources = core.resources;
   const auto &tier = resources.kvTier;
+  const std::optional<StatusSample::KvSpill> &spill = sample.kvSpill;
+  const uint64_t spilledKvReadBytes = (spill && spill->blockCache ? spill->blockCache->reads.readBytes : 0) +
+                                      (spill && spill->historyStream ? spill->historyStream->bytes : 0);
+  uint64_t weightsReadBytes = sample.streamedTable ? sample.streamedTable->readBytes : 0;
+  for (size_t use = 0; sample.streamedExperts && use < std::size(kStreamedUses); ++use)
+    weightsReadBytes += sample.streamedExperts->uses[use].readBytes;
   w.object([&] {
     w.field("capacity_bytes", tier.capacityBytes)
         .field("limit_bytes", tier.limitBytes)
@@ -514,6 +528,8 @@ void writeDisk(json::Writer &w, const engine::EngineSnapshot &core) {
         .field("write_budget_bytes", tier.writeBudgetBytes)
         .field("writes_deferred_ms", tier.writesDeferredMicroseconds / 1000.0)
         .field("read_bytes", tier.readBytes)
+        .field("spilled_kv_read_bytes", spilledKvReadBytes)
+        .field("weights_read_bytes", weightsReadBytes)
         .field("written_bytes", tier.writtenBytes)
         .field("written_last_hour_bytes", tier.writeRate.hourBytes)
         .field("written_last_day_bytes", tier.writeRate.dayBytes)
@@ -527,7 +543,34 @@ void writeDisk(json::Writer &w, const engine::EngineSnapshot &core) {
         .field("kv_pending_pages", tier.pendingPages)
         .field("persistent", resources.persistent)
         .field("kv_copies", tier.copies)
-        .field("kv_copy_failures", tier.copyFailures);
+        .field("kv_copy_failures", tier.copyFailures)
+        .field("kv_rewrites", tier.rewrites)
+        .field("kv_rewritten_bytes", tier.rewrittenBytes);
+    // What each class of the cache's writes stored (kv_spill has its own).
+    w.object("written_by", [&] {
+      w.field("states", resources.stateCache.offloadBytes)
+          .field("kv_demotions", tier.demotedBytes)
+          .field("kv_copies", tier.copiedBytes)
+          .field("kv_window_parts", tier.windowPartBytes);
+    });
+    // Why the SSD cache the start asked for is off; absent while it is on, or set Off.
+    if (!tier.offReason.empty())
+      w.field("off_reason", tier.offReason);
+    // Damage the persistent cache's files showed: copies whose reads failed
+    // their checksums, and records past the end of a file cut short.
+    const model::SlotFileDamage &damage = sample.cacheDamage;
+    w.object("damage", [&] {
+      w.field("checksum_failures", damage.checksumFailures).field("cut_copies", damage.cutCopies);
+    });
+    // What the quota gave up for room, by kind (Cache::freeDiskSpace).
+    w.object("quota_given_up", [&] {
+      const auto &given = tier.quotaGivenUp;
+      w.field("window_parts", given[0])
+          .field("kv_copies", given[1])
+          .field("state_copies", given[2])
+          .field("states", given[3])
+          .field("states_in_use", given[4]);
+    });
     w.object("taken_back", [&] {
       w.field("states", resources.adoption.states)
           .field("kv_blocks", resources.adoption.blocks)
@@ -557,6 +600,9 @@ void writeCache(json::Writer &w, const engine::EngineSnapshot &core) {
         .field("kv_disk_hit_tokens", core.resources.kvTier.restores * kv::kPageTokens)
         .field("lost_state_misses", lookup.lostStateMisses)
         .field("reused_tokens", core.reusedTokens)
+        .field("prompt_tokens", core.promptTokens)
+        .field("reused_disk_tokens", core.reusedDiskTokens)
+        .field("token_hit_rate", core.promptTokens ? double(core.reusedTokens) / double(core.promptTokens) : 0.0)
         .field("deduplicated_kv_tokens", core.deduplicatedKvTokens)
         .field("replay_state_publications", core.replayStatePublications)
         .field("deduplicated_state_publications", core.deduplicatedStatePublications)
@@ -574,6 +620,13 @@ void writeCache(json::Writer &w, const engine::EngineSnapshot &core) {
         .field("priority_suspensions", core.prioritySuspensions)
         .field("resource_resumptions", core.resourceResumptions)
         .field("resource_replay_tokens", core.resourceReplayTokens);
+    // Starts by why their reuse stopped (ReuseEnd).
+    w.object("reuse_ends", [&] {
+      w.field("nothing_matched", core.reuseEnds[size_t(ReuseEnd::NothingMatched)])
+          .field("prefix_end", core.reuseEnds[size_t(ReuseEnd::PrefixEnd)])
+          .field("kv_without_state", core.reuseEnds[size_t(ReuseEnd::KvWithoutState)])
+          .field("disk_read_failed", core.reuseEnds[size_t(ReuseEnd::DiskReadFailed)]);
+    });
   });
 }
 
@@ -596,7 +649,7 @@ void writeModelTiming(json::Writer &w, const model::ModelTelemetry &telemetry) {
   });
 }
 
-void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core) {
+void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core, uint32_t lanes) {
   const auto &scheduler = core.scheduler;
   w.object([&] {
     w.field("queued", scheduler.queued)
@@ -610,7 +663,7 @@ void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core) {
         .field("prefill_rows", scheduler.prefillRows)
         .field("decode_batches", scheduler.decodeBatches);
     w.object("decode_batches_by_width", [&] {
-      for (uint32_t width = 1; width <= model::ExecutionLimits::maximumBatchWidth; ++width)
+      for (uint32_t width = 1; width <= lanes; ++width)
         w.key("b" + std::to_string(width)).value(scheduler.decodeBatchesByWidth[width - 1]);
     });
     w.field("decode_gap_target_ms", scheduler.decodeGapTargetMilliseconds).key("contended_prefill_ms");
@@ -692,11 +745,11 @@ void writeMetrics(json::Writer &w, const RuntimeMetricsSnapshot &metrics, const 
 }
 
 // Each warmup step, whether it ran, and the steps memory kept from running.
-void writeWarmup(json::Writer &w, const WarmupReport &warmup) {
+void writeWarmup(json::Writer &w, const WarmupReport &warmup, uint32_t lanes) {
   std::vector<std::pair<std::string, WarmupStepStatus>> steps{
       {"prefill_" + std::to_string(model::ExecutionLimits::prefillTokenBudget), warmup.maximumPrefill},
       {"prefill_row_classes", warmup.prefillRowClasses}};
-  for (uint32_t width = 1; width <= model::ExecutionLimits::maximumBatchWidth; ++width)
+  for (uint32_t width = 1; width <= lanes; ++width)
     steps.emplace_back("decode_b" + std::to_string(width), warmup.decodeBatches[width - 1]);
   steps.emplace_back("composite_state_restore", warmup.compositeStateRestore);
   w.object([&] {
@@ -748,13 +801,19 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("restoring", resourceWait.restoring)
           .field("suspended", resourceWait.suspended)
           .field("draining", resourceWait.draining)
-          .field("oldest_wait_ms", resourceWait.oldestWaitMilliseconds);
+          .field("oldest_wait_ms", resourceWait.oldestWaitMilliseconds)
+          .field("stalled_wait_ms", resourceWait.stalledWaitMilliseconds);
     });
     w.object("loop", [&] {
       w.field("max_tick_ms", sample.loopMaxTickMilliseconds)
           .field("stall_budget_ms", supervision::kLoopStall.count())
           .key("tick_host_ms");
       writeLatency(w, core.tickHostMilliseconds);
+    });
+    // The share of the time the loop keeps the GPU at work, which trades
+    // speed for heat, and the time its pauses held commands back.
+    w.object("gpu_share", [&] {
+      w.field("percent", core.gpuSharePercent).field("paused_ms", core.pausedMilliseconds);
     });
     w.key("identity");
     writeIdentity(w, start.cacheIdentity);
@@ -786,7 +845,7 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     w.key("state");
     writeState(w, core.resources, executorTelemetry);
     w.key("disk");
-    writeDisk(w, core);
+    writeDisk(w, core, sample);
     w.key("cache");
     writeCache(w, core);
     w.object("draft_context", [&] {
@@ -812,7 +871,8 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("total_residual_wait_ms", executorTelemetry.totalConstrainedMaskWaitSeconds * 1000.0);
     });
     w.object("images", [&] {
-      w.field("encodes", executorTelemetry.imageEncodes)
+      w.field("pixels_requested", core.pixelsRequested)
+          .field("encodes", executorTelemetry.imageEncodes)
           .field("embedding_reuses", executorTelemetry.imageEmbeddingReuses)
           .field("embedding_evictions", executorTelemetry.imageEmbeddingEvictions)
           .field("arena_bytes", executorTelemetry.visionArenaBytes)
@@ -821,19 +881,20 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("rows_bytes", executorTelemetry.imageRowsBytes);
     });
     w.key("scheduler");
-    writeScheduler(w, core);
+    writeScheduler(w, core, plan.breakdown().maximumBatchWidth);
     w.key("active_requests");
     writeActiveRequests(w, core, sample.kvSpill.has_value());
     w.object("requests", [&] {
       w.field("submitted", core.submitted)
           .field("completed", core.completed)
           .field("cancelled", core.cancelled)
+          .field("timed_out", core.timedOut)
           .field("failed", core.failed);
     });
     w.key("metrics");
     writeMetrics(w, sample.metrics, core);
     w.key("warmup");
-    writeWarmup(w, start.warmup);
+    writeWarmup(w, start.warmup, plan.breakdown().maximumBatchWidth);
     w.object("metal", [&] {
       w.field("healthy", sample.metalHealthy)
           .field("failure_reason", sample.metalFailureReason)

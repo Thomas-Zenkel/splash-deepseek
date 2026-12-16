@@ -90,6 +90,10 @@ struct DeepSeek41Layout final : QwenHybridLayout {
                           .attentionKvHeads = 1,
                           .attentionHeadDimension = 512,
                           .attentionGate = false,
+                          // It loads from a GGUF alone, whose norms its
+                          // images take as stored: no safetensors storage to
+                          // tell (Inkling-2-Mini's states 1 so too).
+                          .attentionNormMean = 1.0F,
                           .rotaryPairs = 32,
                           .rotaryTheta = 10'000.0F,
                           .slidingWindow = 128,
@@ -103,6 +107,8 @@ struct DeepSeek41Layout final : QwenHybridLayout {
                           .moeRouter = ops::MoeRouter::SqrtSoftplusNormalized,
                           .sharedExpertSlices = 1,
                           .sharedExpertGate = false,
+                          .expertSelectionBias = true,
+                          .expertRoutedScale = 1.5F,
                           .deepseek = {.queryRank = 1280,
                                        .outputRank = 1024,
                                        .outputGroups = 8,
@@ -238,8 +244,10 @@ struct DeepSeek41Weights final : QwenTargetWeightsBase {
 
 // The Engram's tables in the target's GGUF: per_layer_token_embd, the IQ4_NL
 // rows of a head's values of every Engram layer's heads, back to back as one
-// table in the split GGUF's last part (the file `file` of the target's),
-// which one row store streams (DeepSeek41Weights::streamedTable).
+// table in whichever part of the split GGUF holds it (the file `file` of the
+// target's: the last of the 1017 releases, the third of seven of
+// AtomicChat's 1214 ones), which one row store streams
+// (DeepSeek41Weights::streamedTable).
 struct DeepSeek41EngramTables final {
   SparseRowTable table;
   uint32_t file = 0;
@@ -291,6 +299,13 @@ class WeightFile;
 [[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const DeepSeek41Layout &layout,
                                                             const QwenTargetGeometry &geometry,
                                                             uint32_t prefillChunks, uint64_t tableRowBytes);
+// No shared attention workspace: DeepSeek-V4.1's latent attention reads its
+// pages itself, on scratch of its own (qwenTargetScratchBytes).
+[[nodiscard]] inline ops::AttentionWorkspace qwenTargetAttentionWorkspace(const DeepSeek41Layout &,
+                                                                         const ops::ExecutionPlans &,
+                                                                         const QwenTargetGeometry &, ops::StepKind) {
+  return {};
+}
 // The rows of each lane of a decode step `step` in DeepSeek-V4.1's own layout
 // of its lanes' rows (DeepSeek41Target): its lane cap, the most rows its
 // packed layout gives a lane, whatever rows the step takes, so that a lane's

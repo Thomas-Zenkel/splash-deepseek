@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace splash::model {
 namespace {
@@ -52,7 +53,8 @@ ops::Projection subsetRows(const metal::MetalBackend &backend, const ops::Projec
 } // namespace
 
 DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
-                              uint32_t intermediateSize, float rotaryTheta, std::span<const uint32_t> targetLayers) {
+                              uint32_t intermediateSize, float rotaryTheta, std::span<const uint32_t> targetLayers,
+                              DraftAttentionHeads heads) {
   constexpr uint32_t most = ExecutionLimits::maximumDraftTargetLayers;
   if (targetLayers.empty() || targetLayers.size() > most ||
       std::ranges::adjacent_find(targetLayers, std::ranges::greater_equal{}) != targetLayers.end())
@@ -63,17 +65,28 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
   if (!intermediateSize || intermediateSize % 64)
     throw std::invalid_argument("a DFlash2 draft's intermediate size is a positive multiple of 64");
   if (!(rotaryTheta > 0)) throw std::invalid_argument("a DFlash2 draft's rotary theta is positive");
+  if (!draft_heads_compiled(heads.query, heads.kv)) {
+    std::vector<std::string> pairs;
+#define SPLASH_DRAFT_HEADS_NAME(q, kv, suffix, kv_suffix) pairs.push_back(std::to_string(q) + " over " + std::to_string(kv));
+    SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_HEADS_NAME)
+#undef SPLASH_DRAFT_HEADS_NAME
+    std::string compiled = pairs.front();
+    for (size_t i = 1; i < pairs.size(); ++i) compiled += (i + 1 == pairs.size() ? " and " : ", ") + pairs[i];
+    throw std::invalid_argument("a DFlash2 draft's attention has " + std::to_string(heads.query) + " query heads over " +
+                                std::to_string(heads.kv) + " KV heads; the draft kernels are built for " + compiled);
+  }
   DFlashDraftLayout layout{.layers = layers,
                            .hiddenSize = hiddenSize,
                            .vocabularySize = vocabularySize,
                            .dynamicSize = draft_dynamic_width(hiddenSize),
-                           .qkvSize = SPLASH_DRAFT_QKV_WIDTH,
-                           .attentionSize = SPLASH_DRAFT_ATTENTION_WIDTH,
+                           .qkvSize = draft_qkv_width(heads.query, heads.kv),
+                           .attentionSize = draft_attention_width(heads.query),
                            .intermediateSize = intermediateSize,
                            .attentionHeadDimension = SPLASH_DRAFT_HEAD_DIMENSION,
                            .rotaryTheta = rotaryTheta,
                            .selectorRank = SPLASH_DRAFT_SELECTOR_RANK,
-                           .kvHeads = SPLASH_DRAFT_KV_HEADS,
+                           .kvHeads = heads.kv,
+                           .causalAttention = heads.causal,
                            .targetLayerCount = static_cast<uint32_t>(targetLayers.size())};
   std::ranges::copy(targetLayers, layout.targetLayers.begin());
   requireLayout(layout);
@@ -139,13 +152,20 @@ DFlashContextWindow::~DFlashContextWindow() {
 DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
                          metal::MetalBackend &backend,
                          const ops::ExecutionPlans &operators,
-                         const ops::Projection &head, ops::DraftVocabulary subset)
+                         const ops::Projection &head, ops::DraftVocabulary subset,
+                         ops::LogitFinishValues finish, ops::StopTokens stopTokens,
+                         ops::DraftVocabulary narrowSubset)
     : weights_(weights), backend_(backend), operators_(operators),
-      selector_(weights.layout.vocabularySize), head_(head), subset_(subset),
-      subsetHead_(subsetRows(backend, head, subset)),
+      selector_(finish.tokens, stopTokens), head_(head), subset_(subset), narrowSubset_(narrowSubset),
+      finish_(finish), subsetHead_(subsetRows(backend, head, subset)),
+      narrowSubsetHead_(subsetRows(backend, head, narrowSubset).plannedAs(subsetHead_.outputSize)),
       contextKvProjections_(contextKvRows(backend, weights)) {
   if (head.outputSize != weights.layout.vocabularySize)
     throw std::invalid_argument("a draft's head is its vocabulary's");
+  if (!finish.tokens || finish.tokens > head.outputSize || !(finish.softcap >= 0.0F) ||
+      (finish.tokens != head.outputSize &&
+       (subset != ops::DraftVocabulary{} || narrowSubset != ops::DraftVocabulary{})))
+    throw std::invalid_argument("a draft's head finish holds its tokens, a padded head's over its whole vocabulary");
 }
 
 ops::DraftVocabulary DFlashDraft::vocabulary(ops::DraftVocabulary subset,
@@ -170,19 +190,26 @@ DFlashDraftStep DFlashDraft::step(std::span<const uint32_t> cacheLengths,
   if (cacheLengths.size() != lanes.size() || lanes.size() > anchors.size())
     throw std::invalid_argument("a draft step's lanes, a batch's at most, each have a cache length and a tree");
   std::ranges::transform(lanes, anchors.begin(), &ops::DraftTreeLane::anchor);
-  return {cacheLengths, lanes, vocabulary(subset_, tokens, std::span(anchors).first(lanes.size()))};
+  const auto activeAnchors = std::span(anchors).first(lanes.size());
+  if (narrowSubset_ != ops::DraftVocabulary{}) {
+    const ops::DraftVocabulary narrow = vocabulary(narrowSubset_, tokens, activeAnchors);
+    if (narrow != ops::DraftVocabulary{}) return {cacheLengths, lanes, narrow};
+  }
+  return {cacheLengths, lanes, vocabulary(subset_, tokens, activeAnchors)};
 }
 
 const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const {
+  if (narrowSubset_ != ops::DraftVocabulary{} && vocabulary == narrowSubset_) return narrowSubsetHead_;
   if (vocabulary == subset_) return subsetHead_;
   if (vocabulary == ops::DraftVocabulary{}) return head_;
-  throw std::invalid_argument("a draft proposes from the whole vocabulary or its subset");
+  throw std::invalid_argument("a draft proposes from the whole vocabulary or one of its subsets");
 }
 
 void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                                const DFlashDraftStep &step) const {
   selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
-                step.lanes);
+                head(step.vocabulary).outputSize, step.lanes,
+                operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
 }
 
 void DFlashDraft::addContextPrefill(
@@ -259,30 +286,8 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
   }
 }
 
-uint32_t DFlashDraft::decodeStorageLanes(uint32_t lanes) const {
-  const ops::Linear &linear = operators_.draftLinear();
-  const uint32_t rows = lanes * ExecutionLimits::draftQueryRows;
-  uint32_t storageRows = rows;
-  const auto include = [&](const ops::Projection &p) {
-    storageRows = std::max(storageRows, linear.storageRows(rows, p.shape()));
-  };
-  for (const DFlashDraftLayerWeights &layer : weights_.layers)
-    for (const ops::Projection *p : {&layer.attentionDynamic, &layer.qkvProjection, &layer.outputProjection,
-                                     &layer.mlpDynamic, &layer.gateProjection, &layer.upProjection,
-                                     &layer.downProjection})
-      include(*p);
-  include(weights_.contextProjection);
-  include(weights_.selectorProjection);
-  for (const ops::Projection &p : contextKvProjections_) include(p);
-  // Its view of the head's rows, on the target's plans as the head (addDecode).
-  storageRows = std::max(storageRows, operators_.linear().storageRows(rows, subsetHead_.shape()));
-  return storageRows / ExecutionLimits::draftQueryRows;
-}
-
-void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
-                            const DFlashDraftStep &step) const {
-  const std::span<const uint32_t> cacheLengths = step.cacheLengths;
-  const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
+void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t lanes,
+                            const metal::MetalBuffer &lengths) const {
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth ||
       buffers.persistentKeys.size() != weights_.layout.layers ||
       buffers.persistentValues.size() != weights_.layout.layers) {
@@ -320,12 +325,10 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
          weights.keyNorm, buffers.ropeCos, buffers.ropeSin, buffers.queryKeys,
          buffers.queryValues},
         attentionPlan);
-    ops::DraftAttention::addDecode(
-        graph,
-        {buffers.attention, buffers.persistentKeys[layer],
-         buffers.persistentValues[layer], buffers.queryKeys,
-         buffers.queryValues},
-        cacheLengths, attentionPlan);
+    const ops::DraftDecodeAttentionBuffers attention{buffers.attention, buffers.persistentKeys[layer],
+                                                     buffers.persistentValues[layer], buffers.queryKeys,
+                                                     buffers.queryValues};
+    ops::DraftAttention::addDecode(graph, attention, lengths, attentionPlan);
     linear.add(graph, {.input = buffers.attention, .output = buffers.projected, .scratch = scratch},
                weights.outputProjection, linear.plan(weights.outputProjection, rows));
     ops::DraftAttention::addConvolution(
@@ -360,13 +363,21 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
          buffers.residual, buffers.hidden[next]},
         attentionPlan, ops::DraftConvolutionStage::Residual);
   }
+}
 
+void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
+                          const DFlashDraftStep &step) const {
+  const DFlashDraftLayout &layout = weights_.layout;
+  const uint32_t rows = static_cast<uint32_t>(step.cacheLengths.size()) * ExecutionLimits::draftQueryRows;
+  const ops::Linear &linear = operators_.draftLinear();
+  const ops::LinearScratch &scratch = buffers.linearScratch;
   // The final norm feeds the shared vocabulary head and then the selector;
   // the selector reuses whatever table the head leaves when the layouts match.
-  // The head is the target's weights, so it runs on the target's plans, as
-  // its scratch is sized (DecodeArena::linearScratchSize): only the draft's
-  // own projections keep bf16 activations.
-  const ops::Linear &target = operators_.linear();
+  // The head is the target's weights, so it runs on the target's plans of a
+  // decode step, as its storage and scratch are sized (draftStepLanes,
+  // DecodeArena::linearScratchSize): only the draft's own projections keep
+  // bf16 activations.
+  const ops::Linear &target = operators_.decodeLinear();
   const ops::Projection &vocabularyProjection = head(step.vocabulary);
   const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
   const ops::PreparedInput finalHidden = ops::Normalization::addRms(
@@ -375,6 +386,11 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   const ops::PreparedInput afterHead = target.add(
       graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
       vocabularyProjection, headPlan);
+  // The logits are left as the head writes them: the selector reads only its
+  // tokens' columns of a padded head's rows (the constructor holds such a
+  // head to its whole vocabulary: a view of the head holds whole tiles of its
+  // rows, QUANT_TILE_ROWS, which need not end at its tokens), and the softcap
+  // waits for the selector's edges (addSelection).
   linear.add(graph,
              {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
               .prepared = afterHead},
@@ -398,9 +414,10 @@ void DFlashDraft::addContextCommit(
   }
   ops::requireStepRows(step);
   const DFlashDraftLayout &layout = weights_.layout;
-  // The context projections run over the step's rows.
+  // The context projections run over the step's rows, on the draft's plans
+  // of a decode step.
   const uint32_t rows = step.rows;
-  const ops::Linear &linear = operators_.draftLinear();
+  const ops::Linear &linear = operators_.draftDecodeLinear();
   const ops::LinearScratch &scratch = buffers.linearScratch;
   linear.add(graph, {.input = buffers.capturedTargetHidden, .output = buffers.projected, .scratch = scratch},
              weights_.contextProjection, linear.plan(weights_.contextProjection, rows));

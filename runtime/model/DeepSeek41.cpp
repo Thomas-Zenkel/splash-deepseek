@@ -132,7 +132,8 @@ void requireDeepSeek41Layout(const DeepSeek41Layout &layout) {
       d.indexerHeadDimension != LATENT_INDEX_DIM || !d.indexerHeads || d.indexerHeads > LATENT_INDEX_MAX_HEADS ||
       !d.indexerTopGroups || d.engramNgram < 2 || !d.engramHeads || !d.engramHeadDimension ||
       !d.sinkhornIterations || layout.ffnKind != QwenFfnKind::SparseMoe ||
-      layout.moeRouter != ops::MoeRouter::SqrtSoftplusNormalized || layout.sharedExpertSlices != 1 ||
+      layout.moeRouter != ops::MoeRouter::SqrtSoftplusNormalized || !layout.expertSelectionBias ||
+      layout.expertRoutedScale != d.routeScale || layout.sharedExpertSlices != 1 ||
       layout.sharedExpertGate || layout.leadingDenseLayers || !layout.experts || !layout.expertsPerToken ||
       layout.expertsPerToken > layout.experts || !layout.expertIntermediateSize ||
       !among(d.compressedLayers, layers) || !among(d.pairedLayers, d.compressedLayers) ||

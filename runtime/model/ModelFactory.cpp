@@ -3,6 +3,7 @@
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/LoraAdapter.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsTarget.hpp"
@@ -41,9 +42,9 @@ std::unique_ptr<VisionLoader> planVisionLoader(const std::filesystem::path &root
   return std::make_unique<VisionLoader>(root / "vision", descriptor.visionSource, descriptor.vision);
 }
 
-QwenVisionWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
-                                    const VisionLoader *loader) {
-  return loader ? loadQwenVisionWeights(backend, images, *loader) : QwenVisionWeights{};
+VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
+                                     const VisionLoader *loader) {
+  return loader ? loadVisionTowerWeights(backend, images, *loader) : VisionTowerWeights{};
 }
 
 namespace {
@@ -58,17 +59,30 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Qwen3_6MoeLayout &l
   return loadQwen3_6MoeWeights(backend, layout, files);
 }
 
-TargetWeights readTarget(metal::MetalBackend &backend, const Qwen4ExpLayout &layout,
-                         const QwenTargetFiles &files) {
-  return loadQwen4ExpWeights(backend, layout, files);
-}
-
 TargetWeights readTarget(metal::MetalBackend &backend, const FlintLayout &layout, const QwenTargetFiles &files) {
   return loadFlintWeights(backend, layout, files);
 }
 
+TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout &layout,
+                         const QwenTargetFiles &files) {
+  return loadInkling2LoopWeights(backend, layout, files);
+}
+
 TargetWeights readTarget(metal::MetalBackend &backend, const DeepSeek41Layout &layout, const QwenTargetFiles &files) {
   return loadDeepSeek41Weights(backend, layout, files);
+}
+
+// A family's target, and a looped Qwen4's with its adapter.
+template <class Layout>
+TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
+                         const QwenTargetFiles &files) {
+  return readTarget(backend, layout, files);
+}
+TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
+                         const Qwen4ExpLayout &layout, const QwenTargetFiles &files) {
+  std::optional<Qwen4LoopFiles> adapter;
+  if (descriptor.loopAdapter) adapter.emplace(backend, images, *descriptor.loopAdapter, layout);
+  return loadQwen4ExpWeights(backend, layout, files, adapter ? &*adapter : nullptr);
 }
 
 } // namespace
@@ -94,45 +108,54 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
   const ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
-                                   .readers = options.readers};
-  return std::visit(
+                                   .readers = options.readers,
+                                   .uniformSlots = options.expertUniformSlots};
+  TargetWeights target = std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";
+        // A streamed table's store: its memory and readers here, the rows a
+        // step stages and prefetches from the family.
+        SparseRowStoreOptions table = streamedTableRows(layout);
+        table.cacheBytes = options.streamedTableBytes;
+        table.readers = options.readers;
+        table.fileCache = options.tableFileCache;
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
-          SafetensorsTargetLoader loader(backend, images, directory, layout, experts);
-          return readTarget(backend, layout, std::ref(loader));
+          const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
+          SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights,
+                                         descriptor.oqh);
+          return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {
-          // A streamed table's store: its memory and readers here, the rows
-          // a step stages and prefetches from the family.
-          SparseRowStoreOptions table = streamedTableRows(layout);
-          table.cacheBytes = options.streamedTableBytes;
-          table.readers = options.readers;
-          GgufTargetLoader loader(backend, images, findTargetGgufs(directory), layout.ggufArchitecture, layout, table,
-                                  experts);
-          return readTarget(backend, layout, std::ref(loader));
+          GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
+                                  experts, options.weights);
+          return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         }
         throw std::invalid_argument("unknown target source");
       },
       descriptor.target);
+  // The root's LoRA adapter updates the projections it names (model/LoraAdapter.hpp).
+  if (descriptor.lora)
+    std::visit([&](auto &weights) { attachLoraAdapter(backend, weights, root / "lora", *descriptor.lora); }, target);
+  return target;
 }
 
 } // namespace
 
 QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std::filesystem::path &root,
                                          const ModelDescriptor &descriptor, uint64_t streamedTableBytes,
-                                         std::shared_ptr<SsdReaders> readers,
+                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights,
                                          const ops::ExecutionPlans *operators) {
   if (!descriptor.valid()) throw std::invalid_argument("model descriptor is invalid");
   // Released before the first image, the images load reserved.
   WeightImages images(backend, descriptor.sourceIdentity);
   images.release();
-  const TargetWeights target = loadTarget(backend, images, root, descriptor,
-                                          {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers)});
+  const TargetWeights target =
+      loadTarget(backend, images, root, descriptor,
+                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights});
   QwenTargetGeometry geometry = std::visit(
-      [&](const auto &weights) { return qwenTargetGeometry(weights, descriptor.draft.targetLayerIds()); }, target);
+      [&](const auto &loaded) { return qwenTargetGeometry(loaded, descriptor.draft.targetLayerIds()); }, target);
   const auto *deepseek = std::get_if<DeepSeek41Weights>(&target);
   if (operators && deepseek && descriptor.draft.dspark()) {
     const std::optional<std::filesystem::path> path = findDSparkGguf(root / "draft");
@@ -143,8 +166,8 @@ QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std
       const OpenGguf file(std::vector<std::filesystem::path>{*path});
       dspark = readDSparkLayout(file.file(), *layout);
     }
-    const DSparkWeights weights = loadDSparkWeights(backend, images, *path, dspark);
-    geometry.draftScratchBytes = DSparkDraft::scratchBytes(weights, deepseek->logitsProjection, *operators);
+    const DSparkWeights drafted = loadDSparkWeights(backend, images, *path, dspark);
+    geometry.draftScratchBytes = DSparkDraft::scratchBytes(drafted, deepseek->logitsProjection, *operators);
   }
   return geometry;
 }
@@ -160,11 +183,16 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   result.images = std::make_shared<WeightImages>(backend, result.descriptor.sourceIdentity);
   WeightImages &images = *result.images;
   // Every source's metadata is checked before the first image is written:
-  // the vision tower's and the draft's here, the target's by its loader.
+  // the vision tower's, the draft's and the LoRA adapter's here, the target's
+  // by its loader.
   const auto vision = planVisionLoader(root, result.descriptor);
   std::optional<DraftCheckpointLoader> draft;
   if (result.descriptor.draft.dflash())
     draft.emplace(backend, images, root / "draft", result.descriptor.draft);
+  if (result.descriptor.lora)
+    static_cast<void>(loraAdapterBytes(root / "lora", *result.descriptor.lora,
+                                       std::visit([](const auto &layout) { return loraTargetShapes(layout); },
+                                                  result.descriptor.target)));
   result.target = loadTarget(backend, images, root, result.descriptor, options);
   if (draft)
     result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
@@ -196,6 +224,9 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   records.insert(records.end(), result.vision.files.begin(),
                  result.vision.files.end());
   result.manifestFingerprintSha256 = weightManifestFingerprint(records);
+  if (result.descriptor.lora)
+    result.manifestFingerprintSha256 =
+        weightDigest(result.manifestFingerprintSha256 + " target " + result.targetManifestFingerprint());
   requireCompatibleModel(result);
   return result;
 }

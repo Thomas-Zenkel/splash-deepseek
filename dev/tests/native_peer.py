@@ -9,10 +9,14 @@ from dataclasses import replace
 from server import protocol as wire
 
 _HEADER = struct.Struct("<4sHHQ")
-_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIII")
-_IMAGE_SPAN = struct.Struct("<IIIIQQ")
+_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIII")
+_IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
+# Correlation id, percent.
+_GPU_SHARE = struct.Struct("<QI")
+# Request id, span index; the pixels follow.
+_IMAGE_PIXELS = struct.Struct("<QI")
 
 
 def request_frame(**overrides) -> wire.RequestFrame:
@@ -29,7 +33,6 @@ def request_frame(**overrides) -> wire.RequestFrame:
         seed=0,
         constraint=wire.ConstraintMode.NONE,
         image_spans=(),
-        image_pixels=b"",
         score_tokens=(),
         generation_prompt_tokens=0,
         flags=wire.RequestFlag(0),
@@ -88,7 +91,15 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
             )
         case wire.StartEvent():
             return wire.FrameType.START, struct.pack(
-                "<QII", event.request_id, event.lane, event.matched_prompt_tokens
+                "<QIIIBBBI",
+                event.request_id,
+                event.lane,
+                event.matched_prompt_tokens,
+                event.prefix_tokens,
+                event.state_source,
+                event.lost_state,
+                event.reuse_end,
+                event.reuse_end_tokens,
             )
         case wire.PromptProgressEvent():
             return wire.FrameType.PROMPT_PROGRESS, struct.pack(
@@ -112,6 +123,13 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
                 *event.simulation_tokens,
                 *event.parents,
             )
+        case wire.PixelsRequestEvent():
+            return wire.FrameType.PIXELS_REQUEST, struct.pack(
+                f"<QI{len(event.spans)}I",
+                event.request_id,
+                len(event.spans),
+                *event.spans,
+            )
         case wire.DoneEvent():
             return wire.FrameType.DONE, struct.pack(
                 f"<QBBIIQQQIIIII{len(event.option_logits)}f",
@@ -132,11 +150,13 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
             )
         case wire.ErrorEvent():
             return wire.FrameType.ERROR, struct.pack(
-                f"<BBIQII{len(event.code)}s{len(event.message)}s",
+                f"<BBIQBIII{len(event.code)}s{len(event.message)}s",
                 event.failure_class,
                 event.retryable,
                 event.retry_after_seconds,
                 event.request_id,
+                event.capacity_limit,
+                event.fits_tokens,
                 len(event.code),
                 len(event.message),
                 event.code,
@@ -162,7 +182,7 @@ def _words(payload: bytes, offset: int, count: int) -> tuple[int, ...]:
     return struct.unpack_from(f"<{count}I", payload, offset)
 
 
-def _decode_request(payload: bytes) -> wire.RequestFrame:
+def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
     (
         request_id,
         priority,
@@ -182,22 +202,46 @@ def _decode_request(payload: bytes) -> wire.RequestFrame:
         thinking_tokens,
         thinking_end_count,
         thinking_also_ends,
+        head_tokens,
+        thinking_start_count,
     ) = _REQUEST.unpack_from(payload)
     offset = _REQUEST.size
     prompt = _words(payload, offset, prompt_count)
     offset += 4 * prompt_count
-    spans = tuple(
-        wire.ImageSpan(
-            *_IMAGE_SPAN.unpack_from(payload, offset + index * _IMAGE_SPAN.size)
+    spans = []
+    for index in range(span_count):
+        (
+            span_offset,
+            tokens,
+            grid_height,
+            grid_width,
+            content_height,
+            content_width,
+            digest_lo,
+            digest_hi,
+        ) = _IMAGE_SPAN.unpack_from(payload, offset + index * _IMAGE_SPAN.size)
+        spans.append(
+            wire.ImageSpan(
+                span_offset,
+                tokens,
+                grid_height,
+                grid_width,
+                digest_lo,
+                digest_hi,
+                content_height,
+                content_width,
+                patch,
+            )
         )
-        for index in range(span_count)
-    )
+    spans = tuple(spans)
     offset += _IMAGE_SPAN.size * span_count
-    pixel_bytes = sum(span.pixel_bytes for span in spans)
-    pixels = bytes(payload[offset : offset + pixel_bytes])
-    offset += pixel_bytes
     scores = _words(payload, offset, score_count)
     thinking_end = _words(payload, offset + 4 * score_count, thinking_end_count)
+    thinking_start = _words(
+        payload,
+        offset + 4 * (score_count + thinking_end_count),
+        thinking_start_count,
+    )
     return wire.RequestFrame(
         request_id,
         wire.RequestPriority(priority),
@@ -209,23 +253,29 @@ def _decode_request(payload: bytes) -> wire.RequestFrame:
         seed,
         wire.ConstraintMode(constraint),
         spans,
-        pixels,
         scores,
         generation_prompt_tokens,
         wire.RequestFlag(flags),
         salt_lo | salt_hi << 64,
         None
         if thinking_tokens == 0xFFFFFFFF
-        else wire.ThinkingBudget(thinking_tokens, thinking_end, thinking_also_ends),
+        else wire.ThinkingBudget(
+            thinking_tokens, thinking_end, thinking_also_ends, thinking_start
+        ),
+        head_tokens,
     )
 
 
-def decode_client_frame(frame_type: int, payload: bytes) -> wire.ClientMessage:
+def decode_client_frame(
+    frame_type: int, payload: bytes, patch: int = 16
+) -> wire.ClientMessage:
     """One client frame's message, read as the engine reads it but without
-    checking the rules the server's encoder already enforced."""
+    checking the rules the server's encoder already enforced. patch is the
+    side of an image's patch, the served tower's, which the engine knows and
+    the frame does not state: Qwen's 16 pixels, Inkling's 20."""
     match frame_type:
         case wire.FrameType.REQUEST:
-            return _decode_request(payload)
+            return _decode_request(payload, patch)
         case wire.FrameType.CANCEL:
             return wire.CancelFrame(*_ID.unpack(payload))
         case wire.FrameType.MASK_RESPONSE:
@@ -246,14 +296,23 @@ def decode_client_frame(frame_type: int, payload: bytes) -> wire.ClientMessage:
             return wire.ReleaseRequestFrame(*_ID.unpack(payload))
         case wire.FrameType.STOP:
             return wire.StopFrame(*_ID.unpack(payload))
+        case wire.FrameType.GPU_SHARE:
+            return wire.GpuShareFrame(*_GPU_SHARE.unpack(payload))
+        case wire.FrameType.IMAGE_PIXELS:
+            request_id, span = _IMAGE_PIXELS.unpack_from(payload)
+            return wire.ImagePixelsFrame(
+                request_id, span, bytes(payload[_IMAGE_PIXELS.size :])
+            )
     raise ValueError(f"frame type {frame_type:#06x} is not a client frame")
 
 
 class ClientFrameReader:
     """Splits the server's byte stream into client frames."""
 
-    def __init__(self):
+    def __init__(self, patch: int = 16):
         self._buffer = bytearray()
+        # The served tower's patch side (decode_client_frame).
+        self._patch = patch
 
     def feed(self, data) -> list[tuple[wire.ClientMessage, bytes]]:
         """Each complete frame in what has arrived so far, as its message and
@@ -272,6 +331,11 @@ class ClientFrameReader:
             raw = bytes(self._buffer[:end])
             del self._buffer[:end]
             frames.append(
-                (decode_client_frame(frame_type, raw[wire.FRAME_HEADER_BYTES :]), raw)
+                (
+                    decode_client_frame(
+                        frame_type, raw[wire.FRAME_HEADER_BYTES :], self._patch
+                    ),
+                    raw,
+                )
             )
         return frames

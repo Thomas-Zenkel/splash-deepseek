@@ -233,10 +233,10 @@ public:
     decodeKernels_ = !kernels || std::string_view(kernels) != "0";
     const char *rounding = std::getenv("DEEPSEEK41_KV_ROUNDING");
     rounds_ = !rounding || std::string_view(rounding) != "none";
-    // The MoE's shape, its formats those of most of its blocks' experts.
+    // The MoE's shape (its layout's: the biased sqrt-softplus router, its
+    // scale and the SwiGLU clamp), its formats those of most of its blocks'
+    // experts.
     moeShape_ = layout_.moeBlockShape();
-    moeShape_.routeScale = d_.routeScale;
-    moeShape_.swigluLimit = d_.swigluLimit;
     std::vector<const ops::BlockMoeWeights *> blocks;
     for (const model::DeepSeek41LayerWeights &layer : weights.layers) blocks.push_back(&layer.ffn);
     moeRouterFormat_ = ops::moeRouterFormat(blocks);
@@ -485,7 +485,7 @@ public:
     const uint32_t hidden = layout_.hiddenSize, R = rows_;
     MetalBuffer mixes = alloc(uint64_t{pad(R)} * MHC_MIXES * 4), x = alloc(uint64_t{pad(R)} * hidden * 2);
     MetalBuffer residual = zeroed(uint64_t{pad(R)} * hidden * 2), out = alloc(uint64_t{pad(R)} * hidden * 2);
-    const ops::MoePlan plan = operators_.moe(moeShape_, moeRouterFormat_, R);
+    const ops::MoePlan plan = operators_.moe(moeShape_, moeRouterFormat_, R, ops::StepKind::Prefill);
     ops::MoeScratch scratch;
     for (const ops::MoeScratchField &field : ops::kMoeScratchFields)
       scratch.*field.buffer = zeroed(plan.workspace().*field.bytes);
@@ -754,7 +754,7 @@ public:
     metal::CommandGraph graph;
     ops::Embedding::add(graph, tokenBuffer, target_.tokenEmbedding, embedding, B);
     ops::ManifoldHyperConnection::addInit(graph, embedding, streams, mhc_, B);
-    const ops::MoePlan plan = operators_.moe(moeShape_, moeRouterFormat_, B);
+    const ops::MoePlan plan = operators_.moe(moeShape_, moeRouterFormat_, B, ops::StepKind::Decode);
     for (const model::DeepSeek41LayerWeights &layer : weights_.layers) {
       const size_t index = &layer - weights_.layers.data();
       MetalBuffer mixes = alloc(uint64_t{rows} * MHC_MIXES * 4), x = alloc(uint64_t{rows} * hidden * 2);

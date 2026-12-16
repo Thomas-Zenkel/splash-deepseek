@@ -77,23 +77,39 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
                                   uint32_t block) {
   ops::BlockMoeWeights ffn;
   ffn.router = readFloatSegment(file, "router");
-  if (target.moeRouter == ops::MoeRouter::SqrtSoftplusNormalized)
-    ffn.selectionBias = file.section(uint64_t{target.experts} * kFloat32Bytes, "router-bias");
   if (!experts.store) {
-    ffn.gate.routed = readQuantizedSegment(file, "experts-gate");
-    ffn.up.routed = readQuantizedSegment(file, "experts-up");
-    ffn.down.routed = readQuantizedSegment(file, "experts-down");
+    ffn.gate.routed = readQuantizedSegment(file, "experts-gate", experts.experts);
+    ffn.up.routed = readQuantizedSegment(file, "experts-up", experts.experts);
+    ffn.down.routed = readQuantizedSegment(file, "experts-down", experts.experts);
     ffn.slotTable = experts.resident;
     ffn.slots = experts.experts;
+    const bool trellis = ffn.gate.routed.isTrellis();
+    if (trellis != ffn.up.routed.isTrellis() || trellis != ffn.down.routed.isTrellis())
+      throw WeightStoreError("mixed trellis and GGUF routed experts");
     ffn.chunks = ops::residentExpertChunks(ffn);
   }
-  ffn.gate.shared = readQuantizedSegment(file, "shared-expert-gate");
-  ffn.up.shared = readQuantizedSegment(file, "shared-expert-up");
-  ffn.down.shared = readQuantizedSegment(file, "shared-expert-down");
+  ffn.expertScales = file.section(
+      checkedMultiply<WeightStoreError>(3 * target.experts, kFloat32Bytes, "expert scale bytes"), "expert-scales");
+  if (target.sharedExpertSlices) {
+    ffn.gate.shared = readQuantizedSegment(file, "shared-expert-gate");
+    ffn.up.shared = readQuantizedSegment(file, "shared-expert-up");
+    ffn.down.shared = readQuantizedSegment(file, "shared-expert-down");
+  }
   if (target.sharedExpertGate) ffn.sharedScalarGate = readQuantizedSegment(file, "shared-expert-scalar-gate");
-  // The store keeps the block's router, scalar gate and selection bias,
-  // which predict its routes.
+  if (target.expertSelectionBias)
+    ffn.selectionBias = file.section(
+        checkedMultiply<WeightStoreError>(target.experts, kFloat32Bytes, "selection bias bytes"), "selection-bias");
+  // The store keeps the block's router, scalar gate and selection bias, which
+  // predict its routes: it binds once they are read.
   if (experts.store) experts.store->bind(block, ffn);
+  if (target.sharedExpertSlices) {
+    const bool trellis = ffn.gate.routed.isTrellis();
+    if (trellis != ffn.gate.shared.isTrellis() || trellis != ffn.up.shared.isTrellis() ||
+        trellis != ffn.down.shared.isTrellis())
+      throw WeightStoreError("mixed trellis and GGUF shared experts");
+    // The two halves of each oQh gate_up_proj share the same input signs.
+    ffn.fusedTrellisGateUp = trellis;
+  }
   return ffn;
 }
 

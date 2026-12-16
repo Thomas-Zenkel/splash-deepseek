@@ -3,10 +3,12 @@
 #include "Model.hpp"
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
+#include "metal/abi/DraftAttention.h"
 #include "ops/DraftAttention.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/Linear.hpp"
+#include "ops/LogitFinish.hpp"
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
@@ -73,13 +75,14 @@ private:
 enum class DraftKind : uint8_t { DFlash2, DSpark };
 
 // The dimensions of a DFlash2 draft, as its checkpoint's config.json gives
-// them (ModelDescriptor.mm readDraftLayout): every draft's attention widths
-// and selector are those the kernels are built for; its layers, intermediate
-// size, rotary base and the target layers it reads are its own, and its
-// hidden size and vocabulary its target's. A DSpark's (dsparkDraftLayout)
-// states what the runtime sizes it by alone: its layers, the target's widths
-// and vocabulary, its latent as its one KV head, the target layers it reads,
-// its rotary base and its block; its DFlash2 sizes are zero.
+// them (ModelDescriptor.mm readDraftLayout): its attention heads one of the
+// pairs the kernels are built for, causal or not, and its selector theirs;
+// its layers, intermediate size, rotary base and the target layers it reads
+// are its own, and its hidden size and vocabulary its target's. A DSpark's
+// (dsparkDraftLayout) states what the runtime sizes it by alone: its layers,
+// the target's widths and vocabulary, its latent as its one KV head, the
+// target layers it reads, its rotary base and its block; its DFlash2 sizes
+// are zero.
 struct DFlashDraftLayout final {
   DraftKind kind = DraftKind::DFlash2;
   uint32_t layers = 0;
@@ -93,8 +96,15 @@ struct DFlashDraftLayout final {
   float rotaryTheta = 0.0F;
   uint32_t selectorRank = 0;
   uint32_t kvHeads = 0;
-  // The target layers whose output rows the draft reads, ascending: the
-  // first targetLayerCount of targetLayers, targetHiddenSize() values a row.
+  // Whether a block row attends only the block rows up to its own
+  // (is_causal), as Qwen4-35B-A3B's drafts were trained, or all of them, as
+  // the other families' drafts were.
+  bool causalAttention = false;
+  // The target layer ids whose rows the draft reads, ascending, as its
+  // target's family names them (QwenTargetDimensions::draftReadsLayerInputs,
+  // draftReadsNextMix):
+  // the first targetLayerCount of targetLayers, targetHiddenSize() values a
+  // row.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
   // A DSpark's block: its anchor's row and the noise rows after it, a
@@ -117,7 +127,7 @@ struct DFlashDraftLayout final {
   [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape() const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,
             attentionSize / attentionHeadDimension, kvHeads,
-            attentionHeadDimension};
+            attentionHeadDimension, causalAttention};
   }
   // The key and value columns of the fused QKV projection, all the context
   // writers read.
@@ -128,15 +138,25 @@ struct DFlashDraftLayout final {
   bool operator==(const DFlashDraftLayout &) const = default;
 };
 
+// A DFlash2 draft's attention heads, as its config states them
+// (num_attention_heads, num_key_value_heads, is_causal): by default the draft
+// kernels' first pair, every block row seeing every other.
+struct DraftAttentionHeads final {
+  uint32_t query = SPLASH_DRAFT_QUERY_HEADS;
+  uint32_t kv = SPLASH_DRAFT_KV_HEADS;
+  bool causal = false;
+};
+
 // The layout of a DFlash2 draft of a target of `hiddenSize` and
 // `vocabularySize` with `layers` (at least one) layers of `intermediateSize`
 // (a positive multiple of 64), rotary base `rotaryTheta` (positive), reading
 // the target's layers `targetLayers` (ascending, 1 to
-// ExecutionLimits::maximumDraftTargetLayers): its attention widths and
-// selector are those the kernels are built for.
+// ExecutionLimits::maximumDraftTargetLayers), with attention `heads` (a pair
+// the kernels are built for); its selector is the kernels'.
 [[nodiscard]] DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
                                             uint32_t intermediateSize, float rotaryTheta,
-                                            std::span<const uint32_t> targetLayers);
+                                            std::span<const uint32_t> targetLayers,
+                                            DraftAttentionHeads heads = {});
 
 struct DFlashDecodeBuffers final {
   ops::LinearScratch linearScratch{};
@@ -260,7 +280,7 @@ loadDFlashDraftWeights(metal::MetalBackend &backend, DraftCheckpointLoader &file
 
 // A draft decode step (DFlashDraft::step): each lane's cache length and its
 // tree, which grows from its anchor, and the one vocabulary the step proposes
-// from, whose columns its head writes (DFlashDraft::addDecode) and its
+// from, whose columns its head writes (DFlashDraft::addHead) and its
 // selection reads (addSelection).
 struct DFlashDraftStep final {
   std::span<const uint32_t> cacheLengths;
@@ -273,12 +293,18 @@ struct DFlashDraftStep final {
 // target's sampling and acceptance policy remain outside the model. Its
 // logits are its target's vocabulary head's, `head`, over the whole
 // vocabulary or over `subset` (QwenTargetDimensions::draftVocabulary), a view
-// of the head's rows that reads that share of its weights.
+// of the head's rows that reads that share of its weights, with the head's
+// finish, `finish` (QwenTargetDimensions::logitFinish): no candidate of the
+// rows past its tokens, which a head padded past them drafts over its whole
+// vocabulary to leave out, and its softcap on each candidate's score after
+// the selector's edge, as DFlash2 trains a draft of a softcapped head. Its
+// trees end at its target's stop tokens, `stopTokens` (ops::DraftSelector).
 class DFlashDraft final {
 public:
   DFlashDraft(const DFlashDraftWeights &weights, metal::MetalBackend &backend,
                const ops::ExecutionPlans &operators, const ops::Projection &head,
-               ops::DraftVocabulary subset);
+               ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens,
+               ops::DraftVocabulary narrowSubset = {});
 
   // A lane's tokens that choose the vocabulary of its steps: the last of the
   // tokens it read and its anchor (vocabulary).
@@ -318,17 +344,16 @@ public:
                          std::span<const DFlashDraftRingLayer> ring,
                          uint32_t rows, uint32_t startPosition) const;
 
-  // Lanes of storage the draft's own projections, and its view of the head's
-  // rows of its subset, bind in a decode step of `lanes` lanes
-  // (ops::Linear::storageRows of a draft's block a lane; the whole head's are
-  // QwenTarget::headStorageLanes). A context commit of a step's rows, up to a
-  // verify block's a lane, binds as many lanes of its row tensors, which hold
-  // a verify block's rows a lane: at least the staged tile's rows of any step
-  // of `lanes` lanes (ops::stagedTileRows(T) <= 16 x lanes).
-  [[nodiscard]] uint32_t decodeStorageLanes(uint32_t lanes) const;
-  // A step's draft layers and its logits over its vocabulary, then its
-  // proposals from them.
-  void addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers, const DFlashDraftStep &step) const;
+  // A step's draft layers, of `lanes` lanes, over each lane's history up to
+  // its cache length in `lengths`, which the host (ops::DraftAttention::
+  // writeLengths) or the GPU (addAhead) writes before the step runs; they
+  // read no lane's tokens or vocabulary: the layers' last hidden rows stay in
+  // buffers.hidden for addHead.
+  void addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t lanes,
+                 const metal::MetalBuffer &lengths) const;
+  // The step's logits over its vocabulary and its selector's rows, from the
+  // layers' last hidden rows (addLayers).
+  void addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, const DFlashDraftStep &step) const;
   void addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                     const DFlashDraftStep &step) const;
   // Sets each of `lanes` lanes' mask rows of the draft input `rows` (all but
@@ -362,8 +387,13 @@ private:
   ops::DraftSelector selector_;
   const ops::Projection &head_;
   ops::DraftVocabulary subset_;
-  // The head's rows of the subset's tokens.
+  ops::DraftVocabulary narrowSubset_;
+  ops::LogitFinishValues finish_;
+  // The head's rows of the subset's tokens, and of the narrower subset's,
+  // planned as the subset's (ops::Projection::plannedAs), whose arenas then
+  // hold it on every device.
   ops::Projection subsetHead_;
+  ops::Projection narrowSubsetHead_;
   // Each layer's key and value rows of its QKV projection, views of its
   // planes, which the context writers project with.
   std::vector<ops::Projection> contextKvProjections_;

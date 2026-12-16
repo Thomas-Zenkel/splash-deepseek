@@ -12,7 +12,8 @@ The paths an assembly links, and what reads each:
                          the one derived from the GGUF (ModelDescriptor.mm
                          inspectSourceModel)
   target/<shard>         the MLX safetensors shards except those holding only
-                         vision_tower.* (SafetensorsCheckpoint.mm)
+                         a vision tower's tensors (SafetensorsCheckpoint.mm;
+                         the engine's model-check names a tower's prefixes)
   target/<name>.gguf     the GGUF target, or the parts of a split one
                          (GgufTarget.cpp findTargetGgufs), the last of them
                          under the name the others imply where the variants
@@ -23,7 +24,10 @@ The paths an assembly links, and what reads each:
                          tokenizer class
   tokenizer/<file>       the MLX tokenizer files, or tokenizer.json,
                          tokenizer_config.json and chat_template.jinja derived
-                         from the GGUF (server.py main)
+                         from the GGUF (server.py main), or, for an MLX
+                         target that holds only a tiktoken tokenizer, its
+                         family's release's tokenizer-compat/ files, a third
+                         source the record names ("tokenizer")
   draft/config.json, draft/<name>.safetensors
                          the DFlash2 checkpoint (ModelDescriptor.mm,
                          DraftCheckpoint.cpp), with the mask token's
@@ -31,9 +35,13 @@ The paths an assembly links, and what reads each:
                          the release ships one
   draft/<name>.gguf      a DeepSeek-V4.1 target's DSpark draft
                          (ModelDescriptor.mm, DSpark.cpp)
-  vision/<shard>         the MLX shards holding vision_tower.*
+  vision/<shard>         the MLX shards holding a vision tower's tensors
                          (VisionLoader.cpp, through SafetensorsCheckpoint.mm)
   vision/mmproj.gguf     the GGUF vision projector (VisionLoader.cpp)
+  lora/adapter_config.json, lora/adapter_model.safetensors
+                         a PEFT LoRA adapter the engine applies to the
+                         target as it runs (ModelDescriptor.mm,
+                         LoraAdapter.cpp)
 """
 
 from __future__ import annotations
@@ -48,6 +56,7 @@ from pathlib import Path
 from . import families, gguf, hub, models
 
 GGUF_VISION = "vision/mmproj.gguf"
+LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
 TARGET_FORMATS = ("mlx-affine", "gguf")
 VISION_FORMATS = ("none", "safetensors", "gguf")
 RECORD_KEYS = {
@@ -59,6 +68,16 @@ RECORD_KEYS = {
     "sources",
     "files",
 }
+# A text-only assembly of a family that serves images may record why the
+# Hub's listing of its commit gave no tower Splash serves (vision_unavailable),
+# so that later starts do not ask again until the commit moves
+# (upstream._lacks_tower). One also records whether --weights auto loads any
+# of its weights in another format than the default (quantizable_weights; null
+# where the engine could not say), by which the app offers that option, and
+# what its chat template makes of the reasoning efforts (reasoning, as
+# /v1/models reports it; null where its tokenizer does not load), by which
+# the app offers Thinking's choices; an assembly made before 1.7.4 does not.
+OPTIONAL_RECORD_KEYS = {"vision_unavailable", "quantizable_weights", "reasoning"}
 FILE_RECORD_KEYS = {"path", "bytes", "mtime_ns", "ctime_ns", "digest"}
 
 
@@ -159,20 +178,31 @@ def verify(assembly: Path, *, full=False):
     record = models.read_json(assembly / "model.json")
     if not _well_formed(record):
         raise models.ModelError("invalid resolved model record")
-    for name, entry in record["files"].items():
+    verify_files(assembly, record["files"], full=full)
+    return record
+
+
+def verify_files(assembly, files, *, full=False, previous=None):
+    """Check the links a start uses. A derived assembly may accept retimed
+    sources after hashing them, or reuse its last verification of exactly
+    the same file and digest. Return the records checked for publication."""
+    verified = {}
+    for name, entry in files.items():
         path = assembly / name
         stat = path.stat()
+        current = entry | {"mtime_ns": stat.st_mtime_ns, "ctime_ns": stat.st_ctime_ns}
         if (
             not path.is_symlink()
             or str(path.readlink()) != entry["path"]
             or stat.st_size != entry["bytes"]
-            or stat.st_mtime_ns != entry["mtime_ns"]
-            or stat.st_ctime_ns != entry["ctime_ns"]
+            or (current != entry and previous is None)
         ):
             raise models.ModelError("resolved model file changed: " + name)
-        if full and _digest_of(path, entry["digest"]) != entry["digest"]:
-            raise models.ModelError("source content hash mismatch: " + name)
-    return record
+        if full or (current != entry and current != previous.get(name)):
+            if _digest_of(path, entry["digest"]) != entry["digest"]:
+                raise models.ModelError("source content hash mismatch: " + name)
+        verified[name] = current
+    return verified
 
 
 def _well_formed(record):
@@ -180,7 +210,14 @@ def _well_formed(record):
     sources = record.get("sources")
     files = record.get("files")
     return (
-        set(record) == RECORD_KEYS | ({"metadata"} if gguf_target else set())
+        set(record) - OPTIONAL_RECORD_KEYS
+        == RECORD_KEYS | ({"metadata"} if gguf_target else set())
+        and isinstance(record.get("vision_unavailable", ""), str)
+        and isinstance(record.get("quantizable_weights"), bool | None)
+        and isinstance(record.get("reasoning"), dict | None)
+        and (
+            "vision_unavailable" not in record or record.get("vision_format") == "none"
+        )
         and type(record["version"]) is int
         and record["version"] == 1
         and isinstance(record["model"], str)
@@ -189,7 +226,7 @@ def _well_formed(record):
         and record["vision_format"] in VISION_FORMATS
         and (not gguf_target or models.is_hex_digest(record["metadata"], 64))
         and isinstance(sources, dict)
-        and set(sources) == {"target", "draft"}
+        and set(sources) - {"tokenizer"} == {"target", "draft"}
         and all(
             isinstance(source, dict)
             and set(source) == {"repo", "revision"}
@@ -218,6 +255,16 @@ def _well_formed(record):
     )
 
 
+def _source_files(record):
+    """Local components never become Hub-owned just because they are in
+    a subdirectory of a source's snapshot."""
+    local_draft = record["sources"]["draft"]["revision"] is None
+    for name, entry in record["files"].items():
+        if name.startswith("lora/") or (local_draft and name.startswith("draft/")):
+            continue
+        yield entry
+
+
 def _snapshots(record):
     """(repository ID, commit) of each Hub source an assembly links files
     from -> the snapshot its files lie in. Each is found from a linked file's
@@ -232,7 +279,7 @@ def _snapshots(record):
         if source["revision"] is not None
     }
     snapshots = {}
-    for entry in record["files"].values():
+    for entry in _source_files(record):
         path = hub.snapshot_of(entry["path"])
         key = path and (path.parent.parent.name, path.name)
         if key in sources:
@@ -248,7 +295,9 @@ def pins(record):
 
 
 def source(record, role):
-    """An assembly's source, "target" or "draft", read without the Hub from
+    """An assembly's source, "target", "draft" or "tokenizer" (the release
+    whose tokenizer serves a target that holds only a tiktoken one,
+    upstream.borrowed_tokenizer), read without the Hub from
     what the assembly links: its local directory, or the snapshot its files
     lie in (_snapshots), however the Hub cache is configured now."""
     named = record["sources"][role]
@@ -287,12 +336,42 @@ def recorded_files(models_root: Path):
     return entries
 
 
+def matches_hub_model(record, model):
+    """Compare Hub IDs, including the GGUF variant, without changing the
+    installed spelling used in the record, source paths or cache identity."""
+    return (
+        record["sources"]["target"]["revision"] is not None
+        and record["model"].lower() == model.lower()
+    )
+
+
 def family(path: Path):
     """The family the assembly path names was installed as, its record's
     (families.FAMILIES); None without a record of the shape build writes, or
     for a family this release does not serve."""
     record = recorded(path)
     return record and families.named(record["family"])
+
+
+def vocabulary(path: Path) -> int:
+    """The vocabulary the assembly path names serves: its DFlash2 draft's
+    (draft/config.json), which the engine refuses unless it is its target's
+    (ModelDescriptor.mm readDraftLayout). An assembly of no DFlash2 draft (a
+    DeepSeek-V4.1 DSpark GGUF, or none) serves its target's (config.json,
+    text_config's where it nests one)."""
+    draft = Path(path) / "draft/config.json"
+    if draft.exists():
+        config, name = models.read_json(draft), draft
+    else:
+        name = Path(path) / "config.json"
+        config = models.read_json(name)
+        text = config.get("text_config")
+        if isinstance(text, dict) and "vocab_size" in text:
+            config = text
+    size = config.get("vocab_size")
+    if type(size) is not int or size <= 0:
+        raise models.ModelError(f"{name} names no vocabulary size")
+    return size
 
 
 def _metadata_inputs(files):
@@ -373,6 +452,17 @@ def _check_metadata(entry):
             raise models.ModelError("prepared GGUF metadata changed: " + name)
 
 
+def hold_locked(assembly: Path):
+    """Hold an assembly under its models root's installation lock."""
+    record = (assembly / "model.json").open("rb")
+    try:
+        fcntl.flock(record, fcntl.LOCK_SH)
+        return record
+    except BaseException:
+        record.close()
+        raise
+
+
 def hold(path: Path):
     """The assembly path names, an assembly or a selection link to one, and
     what holds it: its model.json opened under a shared lock, which keeps
@@ -389,8 +479,7 @@ def hold(path: Path):
     try:
         with models.installation_lock(models_root):
             assembly = path.resolve(strict=True)
-            record = (assembly / "model.json").open("rb")
-            fcntl.flock(record, fcntl.LOCK_SH)
+            record = hold_locked(assembly)
     except (FileNotFoundError, NotADirectoryError) as error:
         raise models.ModelError(
             f"{path} names no model Splash prepared: prepare the model again"
@@ -414,31 +503,43 @@ def is_held(assembly: Path) -> bool:
     return False
 
 
-def collect_garbage(models_root: Path, *, updating=False) -> int:
+def collect_garbage(models_root: Path, *, removed=()) -> int:
     """Remove what no installation uses, and return the bytes this frees in
     the Hub cache: assemblies that no selection links and no server holds,
-    with the files of their Hub snapshots no remaining assembly links
-    (hub.release); metadata entries the remaining assemblies do not link;
-    and staging an interrupted installation left. Each is a directory
-    (_directories): anything else there, such as the .DS_Store Finder
-    leaves, is not an installation's. A remaining assembly whose record
-    cannot be read links files no one can tell, so then no Hub cache file
-    goes. Call it under the installation lock, where all of these are
-    written. An update (updating) leaves a snapshot another tool may share
-    whole (hub.release). It only frees space: a failure is a warning
-    (models.freeing), and the rest goes on."""
+    with the pins in their own name (upstream.publish) and the files of
+    their Hub snapshots no remaining assembly links (hub.release); metadata
+    entries the remaining assemblies do not link; and staging an
+    interrupted installation left. Each is a directory (_directories):
+    anything else there, such as the .DS_Store Finder leaves, is not an
+    installation's. A remaining assembly whose record cannot be read links
+    files no one can tell, so then no Hub cache file goes. Call it under the
+    installation lock, where all of these are written. The assemblies in
+    removed, which a removal unlinked, go as a deletion asks; any other
+    goes as the update that replaced it leaves it, whichever collection
+    finds it: a snapshot another tool may share stays whole (hub.release).
+    It only frees space: a failure is a warning (models.freeing), and the
+    rest goes on."""
     resolved, derived = models_root / ".resolved", models_root / ".metadata"
     links = models.selection_links(models_root)
     linked = {link.resolve() for link in links}
-    # The records of the assemblies removed; the files the others link, and
+    # The Hub snapshot files the assemblies collected link: those in removed,
+    # and the others'; the assemblies that remain, whose pins in their own
+    # name are this root's as its links' are; the files these link, and
     # whether their records name them all; the metadata entries they link.
-    gone, kept, known, used = [], set(), True, set()
+    deleted, replaced, remaining = set(), set(), []
+    kept, known, used = set(), True, set()
     for assembly in _directories(resolved.glob("*")):
         if assembly not in linked and not is_held(assembly):
-            gone += [record] if (record := recorded(assembly)) else []
+            if record := recorded(assembly):
+                gone = deleted if assembly in removed else replaced
+                gone.update(_hub_entries(record))
             with models.freeing():
+                for snapshot, _ in pins(record) if record else ():
+                    for ref in hub.pins_of(snapshot, assembly):
+                        hub.unpin(ref)
                 shutil.rmtree(assembly)
             continue
+        remaining.append(assembly)
         # A damaged record protects no metadata: its assembly is rebuilt.
         try:
             files = models.read_json(assembly / "model.json").get("files")
@@ -464,11 +565,13 @@ def collect_garbage(models_root: Path, *, updating=False) -> int:
             shutil.rmtree(stage)
     if not known:
         return 0
-    owners = {hub.pin_owner(link) for link in links}
-    entries = [path for record in gone for path in _hub_entries(record)]
-    # A failure to tell the files kept apart frees none of them.
+    owners = {owner for path in (*links, *remaining) for owner in hub.pin_owners(path)}
+    # A failure to tell the files kept apart frees none of them. What a
+    # removal asks for goes first, so that the files the others link are
+    # told apart from another tool's by what is left (hub._holds_others).
     with models.freeing():
-        return hub.release(entries, kept, owners, keep_shared=updating)
+        freed = hub.release(deleted, kept, owners)
+        return freed + hub.release(replaced, kept, owners, keep_shared=True)
     return 0
 
 
@@ -480,7 +583,7 @@ def _hub_entries(record):
     snapshots = set(_snapshots(record).values())
     return {
         Path(entry["path"])
-        for entry in record["files"].values()
+        for entry in _source_files(record)
         if hub.snapshot_of(entry["path"]) in snapshots
         and _stays_in_its_snapshot(entry["path"])
     }

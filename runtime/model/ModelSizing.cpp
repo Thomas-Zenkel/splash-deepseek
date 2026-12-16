@@ -3,9 +3,11 @@
 #include "model/DSpark.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
+#include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/LoraAdapter.hpp"
 #include "model/ModelFactory.hpp"
-#include "model/SafetensorsImage.hpp"
+#include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/VisionLoader.hpp"
 #include "model/WeightSource.hpp"
@@ -46,9 +48,11 @@ uint64_t loadedBytes(std::span<const gguf::Image> images) {
 // What a target of `layout` whose images `plan` plans for what streams
 // takes, while their sources are open: what loads while every part `streams`
 // lets stream does, and what each such part adds where it loads instead,
-// the routed experts' slot table with them.
+// the routed experts' slot table with them. Its images begin with
+// `layerImages` layer images, the first MoE layer's `firstMoeLayer`.
 template <class Layout, class Plan>
-StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::PlanOptions streams) {
+StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::PlanOptions streams,
+                                uint32_t layerImages, uint32_t firstMoeLayer) {
   streams.streamExperts = streams.streamExperts && layout.ffnKind == QwenFfnKind::SparseMoe;
   StreamableWeights result;
   std::vector<gguf::Image> streamed;
@@ -66,22 +70,25 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
   result.loadedBytes = loadedBytes(streamed);
   for (const gguf::Image &image : streamed)
     if (image.streamedRows) {
-      result.tableBytes = loadedBytes(plan({.streamExperts = streams.streamExperts})) - result.loadedBytes;
+      result.tableBytes =
+          loadedBytes(plan({.streamExperts = streams.streamExperts, .weights = streams.weights})) - result.loadedBytes;
       result.tableRowBytes = image.streamedRows->rowBytes;
       sizeTableStores(result, image.streamedRows->rowBytes, streamedTableRows(layout));
     }
   if (streams.streamExperts) {
-    result.expertBytes = loadedBytes(plan({.streamTable = result.tableBytes != 0})) - result.loadedBytes +
-                         residentExpertSlotsBytes(layout.experts);
+    result.expertBytes =
+        loadedBytes(plan({.streamTable = result.tableBytes != 0, .weights = streams.weights})) - result.loadedBytes +
+        residentExpertSlotsBytes(layout.experts);
     StreamedBlocks blocks;
     blocks.blocks = gguf::streamedExperts(
-        std::span(streamed).subspan(layout.leadingDenseLayers, layout.layers - layout.leadingDenseLayers));
+        std::span(streamed).subspan(firstMoeLayer, layerImages - firstMoeLayer));
     result.expertMinimumBytes = ExpertStore::minimumBytes(blocks, layout.moeBlockShape());
+    result.expertUniformMinimumBytes = ExpertStore::minimumBytes(blocks, layout.moeBlockShape(), true);
   }
   return result;
 }
 
-// DeepSeek-V4.1's Engram tables, the last part of its split `target`
+// DeepSeek-V4.1's Engram tables, a part of its split `target`
 // (deepSeek41EngramTables): a table that only streams, through a row cache,
 // or, where `streams` leaves it to load, more than a Mac holds. The hash's
 // buffers, from the metadata, load with the weights.
@@ -124,25 +131,34 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
         const std::filesystem::path directory = root / "target";
         if (descriptor.targetSource == TargetSource::Gguf) {
           const OpenGguf target(findTargetGgufs(directory));
+          const GgufTargetPlan plan = ggufTargetPlan(layout);
           StreamableWeights weights = targetWeights(
               layout,
-              [&](gguf::PlanOptions options) {
-                return gguf::planImages(target.file(), layout.ggufArchitecture, layout, options);
-              },
-              streams);
+              [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
+              streams, plan.layerImages, plan.firstMoeLayer);
           if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, DeepSeek41Layout>)
             addEngramTables(weights, target.file(), layout, streams.streamTable);
           return weights;
         }
-        const SafetensorsCheckpoint checkpoint(directory);
+        const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh);
+        const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
         return targetWeights(
-            layout, [&](gguf::PlanOptions options) { return safetensors::planImages(checkpoint, layout, options); },
-            streams);
+            layout,
+            [&](gguf::PlanOptions options) { return plan.images(checkpoint, readingValues(options)).images; },
+            streams, plan.layerImages, plan.firstMoeLayer);
       },
       descriptor.target);
   if (descriptor.draft.dflash()) result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
   if (descriptor.draft.dspark()) result.loadedBytes += dsparkImageBytes(root / "draft", descriptor);
-  if (descriptor.hasVision()) result.loadedBytes += visionImageBytes(descriptor.vision);
+  if (descriptor.loopAdapter)
+    result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));
+  if (descriptor.lora)
+    result.loadedBytes += loraAdapterBytes(
+        root / "lora", *descriptor.lora,
+        std::visit([](const auto &layout) { return loraTargetShapes(layout); }, descriptor.target));
+  // The tower's image as its source writes it: an Inkling mmproj's Q8_0
+  // projections make its image 329 MiB against the BF16 one's 610.
+  if (const auto vision = planVisionLoader(root, descriptor)) result.loadedBytes += vision->image().bytes;
   return result;
 }
 

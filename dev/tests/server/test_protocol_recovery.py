@@ -2,6 +2,7 @@ import copy
 import json
 import unittest
 from itertools import product
+from types import SimpleNamespace
 from unittest import mock
 
 from dev.tests.server_fixtures import FakeRuntime, Harness, Plan
@@ -43,7 +44,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
             with self.subTest(
                 display=display, thinking_type=thinking_type, stream=stream
             ):
-                harness = self.harness(FakeRuntime(Plan([[1], [2], [3]])))
+                harness = self.harness(FakeRuntime(Plan([[1], [26], [27]])))
                 status, _, payload = harness.request(
                     "POST",
                     "/v1/messages",
@@ -115,7 +116,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
     def test_null_thinking_display_keeps_default_reasoning(self):
         for thinking_type, stream in product(("enabled", "adaptive"), (False, True)):
             with self.subTest(thinking_type=thinking_type, stream=stream):
-                harness = self.harness(FakeRuntime(Plan([[1], [2], [3]])))
+                harness = self.harness(FakeRuntime(Plan([[1], [26], [27]])))
                 status, _, payload = harness.request(
                     "POST",
                     "/v1/messages",
@@ -130,7 +131,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
 
     def test_chat_body_cannot_set_thinking_display(self):
         # Only Messages hides reasoning, through its thinking.display.
-        harness = self.harness(FakeRuntime(Plan([[1], [2], [3]])))
+        harness = self.harness(FakeRuntime(Plan([[1], [26], [27]])))
         body = request_body(thinking_display="omitted")
         status, _, payload = harness.request("POST", "/v1/chat/completions", body)
         self.assertEqual(status, 200, payload)
@@ -473,7 +474,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
                         json.loads(calls[0]["function"]["arguments"]), {"value": value}
                     )
 
-    def test_anthropic_overflow_has_actual_counts_for_text_and_image_precheck(self):
+    def test_overflow_has_actual_counts_in_both_apis_for_text_and_image_precheck(self):
         harness = self.harness(FakeRuntime(), max_context=2)
         status, _, raw = harness.request("POST", "/v1/messages", request_body())
         self.assertEqual(status, 400)
@@ -490,13 +491,19 @@ class ProtocolRecoveryTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("100 tokens > 1", json.loads(raw)["error"]["message"])
         self.assertIn("image tokens alone", json.loads(raw)["error"]["message"])
+        pad = harness.app.tokenizer.convert_tokens_to_ids(
+            harness.app.chat_format.image_pad
+        )
+        image = SimpleNamespace(tokens=100)
         with self.assertRaises(api_errors.ContextLengthError) as caught:
-            harness.app._check_image_request_size(100, 1, 4)
+            harness.app._expand_image_pads([pad], [image], [0])
         self.assertEqual(caught.exception.input_tokens, 100)
         status, _, raw = harness.request("POST", "/v1/chat/completions", request_body())
         self.assertEqual(status, 400)
+        # The OpenAI shape names both counts too, as the Anthropic one does.
         self.assertEqual(
-            json.loads(raw)["error"]["message"], "prompt exceeds the context window"
+            json.loads(raw)["error"]["message"],
+            "prompt exceeds the context window: 2 tokens > 1 maximum input tokens",
         )
 
 

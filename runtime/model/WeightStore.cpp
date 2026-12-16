@@ -67,7 +67,7 @@ WeightFile::WeightFile(metal::MetalBackend &backend, metal::MetalBuffer image,
                        std::string relativePath, std::string_view expectedMagic,
                        uint32_t expectedLayer, uint32_t expectedType,
                        uint64_t declaredBytes, std::string contentIdentity,
-                       std::shared_ptr<const std::vector<gguf::Fill>> planned)
+                       std::shared_ptr<const std::vector<gguf::Fill>> planned, std::string formats)
     : impl_(std::make_unique<Impl>()) {
     impl_->base = std::move(image);
     impl_->planned = std::move(planned);
@@ -76,7 +76,7 @@ WeightFile::WeightFile(metal::MetalBackend &backend, metal::MetalBuffer image,
     checkWeightHeader(header, impl_->base.sizeBytes(), expectedMagic, expectedLayer, expectedType, relativePath);
     impl_->backend = &backend;
     impl_->record = {std::move(relativePath), std::string(expectedMagic), expectedLayer, expectedType,
-                     declaredBytes, std::move(contentIdentity)};
+                     declaredBytes, std::move(contentIdentity), std::move(formats)};
 }
 
 WeightFile::WeightFile(WeightFile &&) noexcept = default;
@@ -155,10 +155,23 @@ ops::QuantizedSegment readFloatRows(WeightFile &file, const GgufTensorDescriptor
                                std::to_string(d.inputSize) + " values: " + std::string(label));
     return ops::QuantizedSegment::rows(format, d.outputSize, d.inputSize, readRows(file, d, rowBytes, label));
 }
+
+ops::QuantizedSegment readTrellis(WeightFile &file, const GgufTensorDescriptor &d, uint32_t experts,
+                                  std::string_view label) {
+    const auto expected = oqhDescriptor(d.p0, d.outputSize, d.inputSize, experts, d.metaBytes, d.metaGroups);
+    if (!expected || expected->encode() != d.encode())
+        throw WeightStoreError("inconsistent oQh descriptor: " + std::string(label));
+    auto words = file.section(d.plane0Bytes, std::string(label) + "-words");
+    auto signs = file.section(d.plane1Bytes, std::string(label) + "-signs");
+    auto scales = file.section(d.metaTotalBytes, std::string(label) + "-scales");
+    return ops::QuantizedSegment::trellis(d.p0, d.metaBytes, d.metaGroups, d.outputSize, d.inputSize,
+                                          std::move(words), std::move(signs), std::move(scales));
+}
 } // namespace
 
-ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label) {
+ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label, uint32_t experts) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
+    if (d.type == kOqhImageType) return readTrellis(file, d, experts, label);
     // F32 or BF16 values as stored, which no meta unit describes (a GGUF's F32
     // alpha/beta, its QSA indexer); a repacked BF16 tensor has planes.
     if (d.type == ggml::kF32 || (d.type == ggml::kBF16 && !d.metaGroups)) return readFloatRows(file, d, label);
@@ -184,6 +197,7 @@ ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view la
 
 ops::QuantizedSegment readFloatSegment(WeightFile &file, std::string_view label) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
+    if (d.type == kOqhImageType) return readTrellis(file, d, 1, label);
     return readFloatRows(file, d, label);
 }
 
@@ -217,11 +231,14 @@ std::string weightManifestFingerprint(
                   return left.relativePath < right.relativePath;
               });
     std::ostringstream canonical;
-    canonical << "splash-packed-manifest-v1\n";
+    // v2 names each image's loaded formats, so a build that loads a source in
+    // other formats than another never shares its persistent cache.
+    canonical << "splash-packed-manifest-v2\n";
     for (const WeightFileRecord &record : sorted) {
         canonical << record.relativePath << '\t' << record.declaredBytes
                   << '\t' << record.magic << '\t' << record.layer << '\t'
-                  << record.type << '\t' << record.contentIdentity << '\n';
+                  << record.type << '\t' << record.contentIdentity << '\t'
+                  << weightDigest(record.formats) << '\n';
     }
     return weightDigest(canonical.str());
 }

@@ -109,9 +109,11 @@ void blockIndexReader() {
 // shared slice, which fills one tile per tileRows rows. A route takes a
 // grouped row, and the grouped input and intermediate hold the tileRows - 1
 // rows past them that a tile's matmul may read. The grouped input first holds
-// the router's fp32 scores, one row of 256 per token.
-void checkMoe(splash::ops::MoeWorkspace workspace,
-              splash::ops::MoeShape shape, uint32_t rows, uint32_t tileRows) {
+// the router's fp32 scores, one row of 256 per token, and a narrow step's (at
+// most `narrowRows` rows, MoeConfig::narrowRows) them alone: its gate/up pass
+// reads its rows in place.
+void checkMoe(splash::ops::MoeWorkspace workspace, splash::ops::MoeShape shape, uint32_t rows, uint32_t tileRows,
+              uint32_t narrowRows = MOE_NARROW_ROWS) {
   using splash::model::kBFloat16Bytes;
   constexpr uint64_t kRouterScores = 256;
   const uint64_t routes = uint64_t{rows} * (shape.expertsPerToken + shape.sharedSlices);
@@ -127,8 +129,9 @@ void checkMoe(splash::ops::MoeWorkspace workspace,
               workspace.groupedRoutesBytes == routes * sizeof(uint32_t) &&
               workspace.routeRowsBytes == routes * sizeof(uint32_t) &&
               workspace.expertSlotsBytes == uint64_t{shape.experts} * sizeof(uint32_t) &&
-              workspace.groupedInputBytes == std::max(read * shape.hiddenSize * kBFloat16Bytes,
-                                                      uint64_t{rows} * kRouterScores * sizeof(float)) &&
+              workspace.groupedInputBytes ==
+                  std::max(rows <= narrowRows ? 0 : read * shape.hiddenSize * kBFloat16Bytes,
+                           uint64_t{rows} * kRouterScores * sizeof(float)) &&
               workspace.expertIntermediateBytes == read * shape.expertIntermediateSize * kBFloat16Bytes &&
               workspace.expertOutputBytes == routes * shape.hiddenSize * kBFloat16Bytes,
           "MoE workspace changed from baseline");
@@ -151,11 +154,41 @@ void moe() {
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
       const auto workspace = MoE::plan(shape, lanes * 8, {MoeExpertTile::M8}).workspace();
       checkMoe(workspace, shape, lanes * 8, 8);
-      require(workspace.groupedInputBytes <= lanes * single.groupedInputBytes &&
+      // The grouped rows, which a lane's narrow step reads in place but its
+      // passes write, are the intermediate's.
+      require(workspace.expertIntermediateBytes <= lanes * single.expertIntermediateBytes &&
                   workspace.tileDescriptorsBytes <=
                       lanes * single.tileDescriptorsBytes,
               "batched decode workspace exceeds per-lane allocation bound");
     }
+    // A GPU whose narrow steps hold an 8-row tile's rows (Apple9) gathers a
+    // step of 9 to 16 rows: the plan reads its own rows, and its grouped input
+    // holds the grouped rows; one of fewer reads them in place.
+    for (uint32_t rows = 1; rows <= MOE_NARROW_ROWS; ++rows) {
+      const MoePlan plan = MoE::plan(shape, rows, {.expertTile = MoeExpertTile::M8, .narrowRows = 8});
+      require(plan.narrow() == (rows <= 8) && plan.inputRows() == (rows <= 8 ? 8 : rows),
+              "a step past its device's narrow rows read its rows in place");
+      checkMoe(plan.workspace(), shape, rows, 8, 8);
+    }
+    rejects([&] { (void)MoE::plan(shape, 8, {.expertTile = MoeExpertTile::M8, .narrowRows = MOE_NARROW_ROWS + 1}); },
+            "invalid MoE narrow rows", "a narrow step past the in-place matmul's rows was planned");
+    // Chained passes' counters follow the tile count: a word for each tile's
+    // gate/up arrivals and one for each of its down column tiles; their
+    // kernels run the decode tiles alone, both passes in one K partition count.
+    for (const MoeExpertTile tile : {MoeExpertTile::M8, MoeExpertTile::M16, MoeExpertTile::M32}) {
+      const MoePlan plan = MoE::plan(shape, 64, {.expertTile = tile, .chainedPasses = true});
+      require(plan.workspace().tileCountBytes ==
+                  sizeof(MoeTileCount) + uint64_t{plan.maximumTiles()} * (1 + shape.hiddenSize / 64) * sizeof(uint32_t),
+              "chained MoE passes' counters changed from baseline");
+    }
+    rejects([&] {
+      (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .int8Passes = true, .chainedPasses = true});
+    }, "invalid MoE chained passes", "chained int8 passes were planned");
+    rejects([&] {
+      (void)MoE::plan(shape, 8,
+                      {.expertTile = MoeExpertTile::M8, .gateUpPartitions = 2, .downPartitions = 1,
+                       .chainedPasses = true});
+    }, "invalid MoE chained passes", "chained passes of two K partition counts were planned");
     for (const uint32_t rows : {0U, 2049U})
       rejects([&] { (void)MoE::plan(shape, rows, {MoeExpertTile::M32}); }, "invalid MoE rows",
               "a MoE step of no rows or past the budget was planned");
@@ -196,12 +229,13 @@ void sampling() {
     const auto workspace = DraftSelector::workspace(positions);
     const uint64_t count = positions;
     // Partial values carry the 16 x 16 edge table of every position behind
-    // the eight shard partials.
-    require(workspace.partialIdsBytes == count * 8 * 16 * 4 &&
-                workspace.partialValuesBytes == count * (8 + 16) * 16 * 4 &&
+    // the partials of the most shards a row takes (32: DraftSelector::shards
+    // picks 2 to 32 of them by the GPU's cores).
+    require(workspace.partialIdsBytes == count * 32 * 16 * 4 &&
+                workspace.partialValuesBytes == count * (32 + 16) * 16 * 4 &&
                 workspace.candidatesBytes == count * 16 * 4 &&
                 workspace.unaryBytes == count * 16 * 4,
-            "draft sampling workspace changed from the shipped 8-shard ABI");
+            "draft sampling workspace changed from the 32-shard ABI");
   }
   rejects([] { (void)Sampling::workspace(0); }, "invalid sampling workspace row count",
           "a sampling workspace of no rows was sized");

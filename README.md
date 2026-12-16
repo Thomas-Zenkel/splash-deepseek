@@ -1,8 +1,47 @@
-# Splash
+# Splash for DeepSeek-V4.1-Flash
 
-[![CI](https://github.com/incoai/splash/actions/workflows/ci.yml/badge.svg)](https://github.com/incoai/splash/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#quick-start)
+[![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#deepseek-v41-flash-quick-start)
+
+**An unofficial fork of [Splash](https://github.com/incoai/splash) that serves
+DeepSeek-V4.1-Flash on a Mac.**
+
+This repository adds DeepSeek-V4.1-Flash (the 1017 and 1214 releases) and its
+DSpark block drafter to Splash, Inco AI's inference engine for Apple silicon.
+Its 1.75-bit GSQ-RCO build runs on a 48 GB Mac: the routed experts and the
+Engram tables stream from the SSD, the rest stays in memory. Everything else
+Splash serves works as upstream, merged up to Splash 1.8.2.
+
+It is not affiliated with or endorsed by Inco AI. The same work was offered
+upstream as [incoai/splash#619](https://github.com/incoai/splash/pull/619).
+
+## DeepSeek-V4.1-Flash quick start
+
+You need an Apple M3 or newer with macOS 26.4 or later, Xcode 26 or newer with
+its Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`), Python
+3.12–3.14 and about 250 GB of free disk space. The upstream app and Homebrew
+package do not include DeepSeek; build from this checkout:
+
+```bash
+git clone https://github.com/Thomas-Zenkel/splash-deepseek.git
+```
+
+```bash
+cd splash-deepseek
+```
+
+```bash
+./splash serve --model AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_M --draft-model unsloth/DeepSeek-V4.1-Flash-1214-GGUF
+```
+
+The first start builds the engine and downloads the model (231.5 GB) and the
+DSpark drafter (8 GB). Without `--draft-model` it decodes without a drafter,
+about 20% slower on prose and with more memory for experts.
+See [DeepSeek-V4.1-Flash](#deepseek-v41-flash) below for the other builds.
+
+---
+
+The rest of this page is upstream's description of Splash.
 
 **A local inference engine for Apple silicon, built around the model.**
 
@@ -18,16 +57,15 @@ It reuses cached prefixes and batches concurrent requests automatically.
 for an Apple M3 or newer on macOS 26.4 or later, open the disk image and drag
 Splash into Applications.
 
-The command line needs the same Mac and [Homebrew](https://brew.sh):
+Install the CLI with [Homebrew](https://brew.sh) and start a model:
 
 ```bash
 brew install incoai/tap/splash
 splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M
 ```
 
-The first run downloads the model and its matching draft and starts serving
-on `127.0.0.1:8000`. Later starts reuse the downloads; leave room on disk for
-them ([storage requirements](docs/server.md#model-storage)).
+The first run downloads the model and its matching draft. Later starts reuse
+both. See [storage requirements](docs/server.md#model-storage).
 
 Once it prints `Ready`, leave this terminal open. Open <http://127.0.0.1:8000>
 in your browser, or run an installed coding agent from another terminal:
@@ -55,59 +93,60 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
-Reasoning follows the model default; `"reasoning_effort": "none"` turns it off
-in Chat. Anthropic Messages requests reason only when they set `thinking`.
+Reasoning follows the model’s default. In Chat, use `"reasoning_effort": "none"`
+to disable it on models with a thinking switch. Flint decides for itself, and
+Inkling-2-Mini may still reason briefly. In Anthropic Messages, use `thinking`.
+
 [Reasoning settings](docs/server.md#default-reasoning-effort) ·
 [Tool calls](docs/api.md#tool-calls) ·
 [API details](docs/api.md)
 
 ## Models
 
-Splash supports these model families, with a matching DFlash2 draft selected
-automatically:
+Splash automatically selects a matching DFlash2 draft for each model below.
 
-| Model | GGUF example | MLX 4-bit |
+| Model | GGUF example | MLX example |
 | --- | --- | --- |
-| Qwen3.8-27B | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M` | `mlx-community/Qwen3.8-27B-4bit` |
-| Qwen3.6-35B-A3B | `unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M` | `mlx-community/Qwen3.6-35B-A3B-4bit` |
-| Ornith-1.5-122B | `unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL` | `ornith-ai/Ornith-1.5-122B-MLX-4bit` |
-| Qwen3.8-Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | — |
-| Flint | `unsloth/flint-GGUF:UD-Q4_K_XL` | — |
+| Qwen4-35B-A3B | [`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/tree/main) |
+| Qwen3.8-27B | [`unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit/tree/main) |
+| Qwen3.6-35B-A3B | [`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen3.6-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit/tree/main) |
+| Qwen3.5-122B-A10B (including Ornith-1.5-122B) | [`unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF/tree/main) | [`ornith-ai/Ornith-1.5-122B-MLX-4bit`](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-4bit/tree/main) |
+| Qwen3.8-Flash-Next | [`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main) | [`mlx-community/Qwen3.8-Flash-Next-4bit`](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit/tree/main) |
+| Flint | [`unsloth/flint-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/flint-GGUF/tree/main) | [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit/tree/main) |
+| Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
+| DeepSeek-V4.1-Flash | [`AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_M`](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/tree/main/IQ1_M) | — |
 
-Splash also serves DeepSeek-V4.1-Flash
-(`ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF:IQ1_M`), which has no
-DFlash2 draft, so it decodes without one unless `--draft-model` names its
-own. Its IQ1_M build (120.7 GB) streams its routed experts from the SSD, and
-its Engram tables, the last
-part of its split GGUF that its variants share (110.6 GB), always stream;
-it reads llama.cpp's layout of these files (b11870 and newer). A 48 GB Mac serves
-it at 8–11 tokens per second. With `--draft-model
-unsloth/DeepSeek-V4.1-Flash-1017-GGUF` (or a local `dspark-*.gguf`) it decodes
-with its own block drafter DSpark (8 GB, which its experts then lack): on a
-48 GB Mac about 20% faster on prose, more with memory to spare
-([drafts](docs/models.md#drafts)).
+### DeepSeek-V4.1-Flash
 
-Unsloth GGUF variants span **1–8 bits**, including mixed-precision UD formats
-up to `UD-Q8_K_XL`, whose BF16 tensors load too. Whole-BF16 and F16 models are
-not supported: the installer refuses a GGUF whose projections and experts are
-all BF16, F16 or F32.
-[Prism ML Ternary Bonsai 2](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf)
-is also supported in PQ2_0 (7.2 GB), including vision. Pass `OWNER/REPO:VARIANT`
-to `--model`, as in the quick start. MLX targets can be affine 2–8-bit,
-including mixed precision, mxfp4 or nvfp4. NVIDIA's and unsloth's NVFP4
-checkpoints and NVFP4 GGUFs also load. Smaller variants run on
-[24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs).
-[27B variants](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) ·
-[35B variants](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) ·
-[Ornith-1.5-122B variants](https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF/tree/main) ·
-[Flash-Next variants](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main)
+This fork also serves DeepSeek-V4.1-Flash: the 1214 release as above, and the
+1017 release as `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF:IQ1_M`. It
+reads llama.cpp's layout of the model's GGUFs (b11870 and newer). The model
+has no DFlash2 draft, so it decodes without one unless `--draft-model` names
+its own block drafter, DSpark, from the same release:
+`unsloth/DeepSeek-V4.1-Flash-1214-GGUF` for 1214 and
+`unsloth/DeepSeek-V4.1-Flash-1017-GGUF` for 1017 (or a local `dspark-*.gguf`).
+The 1017 drafter does not fit 1214.
 
-Vision and the tokenizer come from the target model's source.
-[Model loading and compatibility](docs/models.md#upstream-model-loading) ·
-[Supported formats](docs/models.md#gguf-targets)
+The IQ1_M builds (about 121 GB of weights) stream their routed experts from
+the SSD, and their Engram tables (110.6 GB, one part of the split GGUF) always
+stream. A 48 GB Mac serves the 1017 build at 8–11 tokens per second, and with
+DSpark (8 GB, which the experts then lack) about 20% faster on prose, more
+with memory to spare ([drafts](docs/models.md#drafts)). Larger builds
+(IQ2_XXS, IQ2_XS) load too and read more from the SSD per token.
 
-To serve files already on this Mac, pass the target's GGUF file or GGUF/MLX
-directory directly, and a compatible local DFlash2 draft:
+Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
+
+- **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
+  checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
+  Qwen4-35B-A3B also loads [oQh v2](docs/models.md#oqh-v2) checkpoints.
+- **[LoRA](docs/models.md#lora-adapters)** · Add `--lora DIR` to apply a PEFT adapter without changing the base weights.
+- **[Mac app](docs/package.md#desktop-app)** · Open **…** next to a model to choose a chat template or load a LoRA adapter
+  or DFlash2 draft from disk or Hugging Face.
+
+[All supported formats](docs/models.md#upstream-model-loading) ·
+[Models tested on 24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs)
+
+To serve local files offline, point Splash at a GGUF file or model directory:
 
 ```bash
 splash serve --model local/qwen \
@@ -122,24 +161,26 @@ See [local model files](docs/models.md#local-model-files) for details.
 
 ## Settings
 
-Memory and context are sized automatically, up to the model's native context
-window. To set your own limits or cache options, add these to `splash serve`:
+Splash sizes memory and context automatically. Qwen4 supports up to 1,048,576
+tokens when memory permits. To override a setting, pass it to `splash serve`.
 
 | Option | Purpose |
 | --- | --- |
 | `--max-memory 28G` | Cap Metal memory use. |
-| `--idle-release off` | Keep the model in memory while idle (default: release after 10m). |
-| `--max-context 100K` | Set the context limit. Up to `1M` tokens. |
-| `--language-only` | Skip vision; serve text only. |
-| `--kv-format bf16` | Use BF16 KV cache. Default: 8-bit (INT8). |
+| `--idle-release off` | Keep the model loaded while idle (default timeout: 10m). |
+| `--max-context 100K` | Set the context limit. |
+| `--language-only` | Skip vision and serve text only. |
+| `--kv-format bf16` | Use BF16 KV cache (Qwen4: also `nvfp4`). Default: INT8. |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
-| `--cached-states exact` | Cache recurrent states unquantized. Default: 8-bit (INT8). |
-| `--activations bf16` | Use BF16 activations. Default: auto. |
-| `--disable-ane` | Prefill on the GPU alone. Default: the 27B also uses the Neural Engine. |
-| `--max-cache-disk 16G` | Cap the SSD cache (default: auto, up to 32 GiB; `0` turns it off). |
+| `--cached-states exact` | Cache recurrent states unquantized. Default: INT8. |
+| `--activations bf16` | Use BF16 activations. |
+| `--disable-ane` | Prefill on the GPU alone. |
+| `--max-cache-disk 16G` | Cap the SSD cache (auto: up to 32 GiB). Use `0` to disable. |
 | `--persistent-cache` | Keep the SSD cache across restarts. Off by default. |
 
-Use `--max-memory` to leave room for other applications.
+Qwen4-35B-A3B and Inkling-2-Mini default to BF16 activations. Other models
+use `auto`. Eligible models use the Neural Engine for prefill when faster.
+
 The server listens on localhost without authentication by default. For LAN
 access, authentication, browser apps on other origins, and other options, see
 [server configuration](docs/server.md#server-configuration) or
@@ -150,12 +191,10 @@ access, authentication, browser apps on other origins, and other options, see
 
 ## Performance
 
-Measured with Splash 1.0 on an M5 Pro (16-core GPU, 48 GB), using its model
-packages and selected SPEED-Bench coding prompts over HTTP. Ratios compare
-with the next-fastest engine measured in that benchmark. Qwen3.8-Flash-Next
-(`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`) was measured the same way
-with this release on an M5 Pro (20-core GPU, 64 GB); its ratios compare with
-Strata serving the same GGUF on that Mac.
+Selected SPEED-Bench coding prompts over HTTP on M5 Pro:
+
+- **Splash 1.0** measured the 35B and 27B on a 16-core GPU with 48 GB. Ratios are against the next-fastest engine in the launch benchmark.
+- **Splash 1.4.0** measured Flash-Next Q2_0 on a 20-core GPU with 64 GB. Ratios are against Strata serving the same GGUF.
 
 | Metric | Qwen3.6-35B-A3B | Qwen3.8-27B | Qwen3.8-Flash-Next |
 | --- | ---: | ---: | ---: |
@@ -165,8 +204,9 @@ Strata serving the same GGUF on that Mac.
 | Aggregate decode · 4 concurrent short prompts | 357 tok/s (2.0×) | 170 tok/s (3.9×) | 171 tok/s (2.4×) |
 
 [Launch benchmarks](https://inco.ai/blog/splash/) ·
-[Measurement details](docs/performance.md#splash-10-launch-benchmarks) ·
-[Run benchmarks locally](docs/validate.md#local-benchmarks)
+[Flash-Next benchmark](https://github.com/incoai/splash/releases/tag/1.4.0) ·
+[Run benchmarks locally](docs/validate.md#local-benchmarks) ·
+[Compare engines on your Mac](docs/validate.md#speed-against-other-engines)
 
 ### GGUF against llama.cpp
 
@@ -191,7 +231,7 @@ That is **2.5–3.2×** as fast on the 35B and **4.5–5.3×** on the 27B
 | llama.cpp: single-token vs. batched | 99.65–99.75% | 97.95% |
 | **Splash vs. llama.cpp** | **99.30–99.45%** | **97.83–98.14%** |
 
-Splash uses BF16 KV and `--disable-ane` in this comparison.
+The next-token comparison used BF16 KV and `--disable-ane`.
 [Benchmark details](docs/performance.md#gguf-against-llamacpp)
 
 ## Design
@@ -204,7 +244,9 @@ ship precompiled, with no Xcode or local tuning required.
 
 ## More
 
+- [What’s new in Splash 1.8.2](docs/release-notes/1.8.2.md)
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
-- [Issues and feedback](https://github.com/incoai/splash/issues)
+- [Issues and feedback on the DeepSeek port](https://github.com/Thomas-Zenkel/splash-deepseek/issues);
+  for Splash itself, [upstream's issues](https://github.com/incoai/splash/issues)
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from
   llama.cpp; see [third-party notices](THIRD_PARTY_NOTICES). Model weights keep their own licenses.

@@ -5,6 +5,7 @@
 #include "engine/FdTransport.hpp"
 #include "engine/Bootstrap.hpp"
 #include "engine/Json.hpp"
+#include "engine/MemoryPlan.hpp"
 #include "engine/NativeArguments.hpp"
 #include "model/ModelDescriptor.hpp"
 
@@ -18,7 +19,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <csignal>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -148,15 +148,19 @@ void printUsage(std::string_view executable) {
       "usage: " + command +
       " serve-native MODEL_DIRECTORY"
       " MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto [MAX_CACHE_DISK_BYTES]"
-      " [--kv-format int8|bf16] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
+      " [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
+      " [--gpu-share PERCENT]"
       " [--max-image-patches PATCHES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
-      " [--max-cache-disk-writes BYTES]"
+      " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off]"
-      " [--activations auto|bf16] [--relaunch-context TOKENS] [--ple-memory BYTES|auto|off]"
+      " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
+      " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--sparse-kv-memory BYTES|auto]"
-      " [--kv-spill always] [--kv-window-trim on|off] [--verify-rows auto|all]");
-  writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [DRAFT_CONFIG]");
+      " [--kv-spill always] [--verify-rows auto|all]"
+      " [--max-concurrent-requests REQUESTS]");
+  writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
+  writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT [headers]");
   writeStderrLine("       " + command + " device-check");
   writeStderrLine("       " + command + " families");
 }
@@ -220,6 +224,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.maximumMemoryBytes = arguments.maxMemoryBytes;
   config.resources.cacheDisk = arguments.maxCacheDisk;
   config.resources.cacheDiskWritesPerDay = arguments.maxCacheDiskWritesBytes;
+  config.resources.cacheHistorySpacingTokens = arguments.cacheHistorySpacingTokens;
   config.resources.persistentCache = arguments.persistentCache;
   config.resources.cacheRoot = arguments.cacheRoot;
   if (const std::filesystem::path caches = splashCaches();
@@ -231,59 +236,22 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.maximumImagePatches = arguments.maxImagePatches;
   config.resources.idleReleaseSeconds = arguments.idleReleaseSeconds;
   config.resources.aneFfn.enabled = arguments.neuralEngine;
+  config.resources.aneFfn.recalibrate = arguments.recalibrateAne;
   config.resources.relaunchContext = arguments.relaunchContext;
   config.resources.pleMemory = arguments.pleMemory;
+  config.resources.pleFileCache = arguments.pleFileCache;
   config.resources.expertMemory = arguments.expertMemory;
   config.resources.sparseKvMemory = arguments.sparseKvMemory;
   config.resources.kvSpillAlways = arguments.kvSpillAlways;
-  config.resources.kvWindowTrim = arguments.kvWindowTrim;
   config.resources.verifyRows = arguments.verifyRows;
+  config.resources.lanes = arguments.lanes;
   config.resources.int8Activations = arguments.int8Activations;
+  config.resources.weights = arguments.weights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.decodeShare = arguments.decodeShare;
+  config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
   return config;
 }
-
-// SIGTERM, SIGINT and SIGHUP end the transport loop instead of killing the
-// process, so the normal destructors run. An inherited ignored SIGHUP (nohup)
-// stays ignored, as it does for the server. SIGPIPE is ignored: a closed
-// parent pipe surfaces as EPIPE, which ends the transport as a shutdown.
-std::atomic<engine::FdTransport *> gShutdownTransport{nullptr};
-
-void requestShutdownFromSignal(int) {
-  const int savedErrno = errno;
-  if (engine::FdTransport *transport =
-          gShutdownTransport.load(std::memory_order_acquire)) {
-    transport->requestShutdown();
-  }
-  errno = savedErrno;
-}
-
-// Keep shutdown idempotent through process teardown. Detach the transport before
-// it is destroyed; later stop signals remain harmless until process exit.
-class ShutdownSignals final {
-public:
-  explicit ShutdownSignals(engine::FdTransport &transport) {
-    gShutdownTransport.store(&transport, std::memory_order_release);
-    struct sigaction action {};
-    action.sa_handler = requestShutdownFromSignal;
-    sigemptyset(&action.sa_mask);
-    action.sa_flags = 0;
-    for (const int number : {SIGTERM, SIGINT, SIGHUP}) {
-      struct sigaction inherited {};
-      if (number == SIGHUP && sigaction(number, nullptr, &inherited) == 0 &&
-          inherited.sa_handler == SIG_IGN)
-        continue;
-      sigaction(number, &action, nullptr);
-    }
-    std::signal(SIGPIPE, SIG_IGN);
-  }
-  ShutdownSignals(const ShutdownSignals &) = delete;
-  ShutdownSignals &operator=(const ShutdownSignals &) = delete;
-  ~ShutdownSignals() {
-    gShutdownTransport.store(nullptr, std::memory_order_release);
-  }
-};
 
 // The time the newest restore points of a persistent cache get to reach the
 // disk once the transport has ended, before the cache closes; the server
@@ -349,7 +317,7 @@ int serveNative(int argc, char **argv) {
   if (const std::filesystem::path caches = splashCaches(); !caches.empty())
     reportLegacyWeightCache(caches / "weights");
   engine::FdTransport transport(STDIN_FILENO, STDOUT_FILENO);
-  ShutdownSignals signals(transport);
+  engine::StopSignals signals(transport);
   std::optional<MemoryPressureMonitor> pressureMonitor;
   IdleSleepAssertion idleSleep;
 
@@ -461,18 +429,63 @@ int checkDevice(int argc) {
 // installer applies before any weight download: the family it describes, as
 // JSON, or the refusal (model::inspectSourceConfiguration).
 int checkModel(int argc, char **argv) {
-  // The draft's config, when given, follows the target's: its config, and a
-  // GGUF's directory of headers after it.
-  const int draftIndex = argc > 2 && std::string_view(argv[2]) == "gguf" ? 6 : 5;
+  // The draft's config, when given, follows the target's: its config, and
+  // the directory of its headers after it, which a GGUF always has.
+  const bool headers = argc > 2 && (std::string_view(argv[2]) == "gguf" ||
+                                    (argc > 5 && std::filesystem::is_directory(argv[5])));
+  const int draftIndex = headers ? 6 : 5;
   if (argc != draftIndex && argc != draftIndex + 1)
     throw engine::UsageError(
-        "model-check takes the source formats, the target's config, a GGUF target's headers and the draft's config");
+        "model-check takes the source formats, the target's config, the target's headers and the draft's config");
   const auto path = [&](int index) {
     return index < argc ? std::optional<std::filesystem::path>(argv[index]) : std::nullopt;
   };
+  std::optional<model::gguf::WeightModes> weights;
   const std::string_view family = model::inspectSourceConfiguration(
-      argv[2], argv[3], argv[4], draftIndex == 6 ? path(5) : std::nullopt, path(draftIndex));
-  std::printf("{\"family\":\"%.*s\"}\n", static_cast<int>(family.size()), family.data());
+      argv[2], argv[3], argv[4], draftIndex == 6 ? path(5) : std::nullopt, path(draftIndex), &weights);
+  // vision_prefixes: the prefixes a safetensors checkpoint gives a vision
+  // tower's tensors, which no target's tensor has, and by which the
+  // installer tells the tower's shards from the target's
+  // (model::visionTensorPrefixes); quantizable_weights: whether
+  // --weights auto loads any weight of the target in another format;
+  // weight_bytes: the bytes its weights load into under either;
+  // memory_budget_bytes: the most this Mac's GPU holds of a start without
+  // --max-memory, weights and all (the engine's automatic budget); these
+  // three absent where its headers were not given.
+  json::Writer w;
+  w.object([&] {
+    w.field("family", family);
+    w.array("vision_prefixes", [&] {
+      for (const std::string_view prefix : model::visionTensorPrefixes()) w.value(prefix);
+    });
+    if (weights) {
+      w.field("quantizable_weights", weights->differ);
+      w.key("weight_bytes");
+      w.object([&] {
+        w.field("original", weights->originalBytes);
+        w.field("auto", weights->autoBytes);
+      });
+      const DeviceCapabilities device = metal::probeDeviceCapabilities();
+      w.field("memory_budget_bytes", engine::EngineMemoryPolicy::hardBudgetBytes(
+                                         device.recommendedMaxWorkingSetBytes, 0, device.physicalMemoryBytes));
+    }
+  });
+  std::printf("%s\n", w.str().c_str());
+  return 0;
+}
+
+// The tower of an upstream model's configuration checked from ROOT's
+// vision/, which the installer links the tower's files into: bound to their
+// headers alone, which it copies before any download, with `headers`
+// after ROOT; else prepared once from the downloaded files. Nothing but its
+// status, or the refusal (model::checkVisionSource).
+int checkVision(int argc, char **argv) {
+  const bool headers = argc == 7 && std::string_view(argv[6]) == "headers";
+  if (argc != 6 && !headers)
+    throw engine::UsageError("vision-check takes the source formats, the target's config, the tower's root and, "
+                             "for its headers alone, headers");
+  model::checkVisionSource(argv[2], argv[3], argv[4], argv[5],
+                           headers ? model::SourceContents::Headers : model::SourceContents::Files);
   return 0;
 }
 
@@ -492,7 +505,12 @@ int printFamilies(int argc) {
             .field("sparse_kv", facts.sparseKv)
             .field("dense_ffn", facts.denseFfn)
             .field("context_tokens", facts.contextTokens)
-            .field("max_context_tokens", facts.maximumContextTokens);
+            .field("max_context_tokens", facts.maximumContextTokens)
+            .field("activations", facts.activations)
+            .array("kv_formats", [&] {
+              for (const kv::FormatFacts &format : kv::kFormatFacts)
+                if (facts.kvFormats & kv::formatBit(format.format)) w.value(format.name);
+            });
       });
   });
   std::printf("%s\n", w.str().c_str());
@@ -510,6 +528,8 @@ int main(int argc, char **argv) {
         return splash::checkDevice(argc);
       if (command == "model-check")
         return splash::checkModel(argc, argv);
+      if (command == "vision-check")
+        return splash::checkVision(argc, argv);
       if (command == "families")
         return splash::printFamilies(argc);
       if (command == "serve-native")

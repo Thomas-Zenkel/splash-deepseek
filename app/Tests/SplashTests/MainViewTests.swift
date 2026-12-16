@@ -75,6 +75,7 @@ struct MainViewTests {
         #expect(state.serverTitle == name)
         #expect(state.server.warmup == ServeRecord.Warmup(steps_done: 3, steps: 10))
         #expect(state.status == "\(state.displayName(of: model)) · Warming up · 3 of 10")
+        #expect(state.announcement == state.status)
         #expect(state.serverStatus.note == Server.Step.warming.note)
         server.signal("warm")
         try await waitFor(state.server.phase == .ready)
@@ -130,7 +131,7 @@ private final class FakeServer {
         let runtime = try FakeRuntime("splash-fake-server", launcher: "stepped_server")
         root = runtime.root
         port = runtime.port
-        state = runtime.state(keychain: Keychain(service: "Splash Tests"))
+        state = runtime.state()
     }
 
     /// Lets the launcher go on past the step that waits for `name`.

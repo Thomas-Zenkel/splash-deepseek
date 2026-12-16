@@ -7,15 +7,15 @@
 
 // A grouped expert tile of at most tile_rows rows (kernels/shared/moe.metal)
 // holds `rows` live rows from its first grouped row on (MoeTileDescriptor).
-// An expert pass runs the matmul of the smallest of 8, 16 and tile_rows rows
-// that holds the live rows and stores the live rows alone: the rows it reads
-// past them, the next tile's or rows of no tile, which the scratch holds up
-// to tile_rows - 1 past the routes' (ops::MoeScratch), give results it
-// discards. The staged passes' column tiles (moe_column_tile) read their live
-// rows alone.
-inline uint moe_matmul_rows(uint rows, uint tile_rows) {
-  return min(tile_rows, rows <= 8 ? 8u : rows <= 16 ? 16u : tile_rows);
-}
+// An expert pass runs the matmul of moe_matmul_rows(rows, tile_rows) rows
+// (metal/abi/MoE.h) and stores the live rows alone: the rows it reads past
+// them, the next tile's or rows of no tile, which the scratch holds up to
+// tile_rows - 1 past the routes' (ops::MoeScratch), give results it discards.
+// Chained down bounds the input itself to the live rows (moe_tile_input_rows):
+// only they are ready when the tile runs.
+// A narrow step's gate/up pass reads its input rows in place, all of them in
+// the matmul of moe_matmul_rows(its rows, MOE_NARROW_ROWS) rows. The staged
+// passes' column tiles (moe_column_tile) read their live rows alone.
 // The staged expert passes run an expert's only tile of at most
 // GGUF_COLUMN_ROWS live rows on the column tile (moe_column_tile in
 // abi/MoE.h). The two tiles sum a row's products in different orders, so a
@@ -41,6 +41,10 @@ inline void moe_live_rows(uint rows, Run run) {
     if (matmul == 16)
       return run(integral_constant<ushort, 16>{});
   }
+  if constexpr (32 < Max) {
+    if (matmul == 32)
+      return run(integral_constant<ushort, 32>{});
+  }
   run(integral_constant<ushort, Max>{});
 }
 
@@ -55,13 +59,13 @@ inline uint moe_shared_slice(uint id, uint first) { return id - first; }
 // routed expert e's planes start at row local * output_size of projection
 // z's regions in the chunk that holds slot slots[e] (moe_expert_chunk),
 // slots being the block's slot table and local the slot's place in its
-// chunk; or, with slot_bytes, local * slot_bytes bytes into them (an expert
-// store's chunks, which keep an expert's planes together in its slot); the
-// Shared slices of the shared expert (ids `experts` on) have a segment of
-// their own, possibly in another format, slice s's planes from tile
-// s * output_size / QUANT_TILE_ROWS (metal/abi/QuantFormat.h) on, and never
-// read the slot table. w1 is the meta plane for formats without a second
-// plane, as the host binds and addresses it.
+// chunk, or, with slot_bytes, local * slot_bytes bytes into them (a store's
+// uniform slots, which keep an expert's planes together in its slot); the
+// Shared slices of the shared expert (ids `experts` on) have a
+// segment of their own, possibly in another format, slice s's planes from
+// tile s * output_size / QUANT_TILE_ROWS (metal/abi/QuantFormat.h) on, and
+// never read the slot table. w1 is the meta plane for formats without a
+// second plane, as the host binds and addresses it.
 struct MoeGgufSegment {
   device uchar *w0;
   device uchar *w1;
@@ -88,11 +92,18 @@ inline MoeGgufSegment moe_gguf_segment(uint expert, uint experts, uint input_siz
     return moe_gguf_planes(f, shared_format, shared_w0, shared_w1, shared_meta, ulong(slice) * output_size,
                            input_size / 32);
   }
+  constant QuantFormat &f = kQuantFormats[routed_format];
   const MoeExpertChunk c = moe_expert_chunk(chunks, floor_slots, chunk_slots, slots[expert], projection);
   if (slot_bytes) {
     const ulong at = ulong(c.local) * slot_bytes;
     return {c.w0 + at, c.w1 + at, c.meta + at, routed_format};
   }
-  constant QuantFormat &f = kQuantFormats[routed_format];
   return moe_gguf_planes(f, routed_format, c.w0, c.w1, c.meta, ulong(c.local) * output_size, input_size / 32);
+}
+
+// The scale an expert pass multiplies the fp32 sums of projection `projection` (0 gate, 1 up, 2 down) by, before it
+// rounds them: routed expert e's, at e of the projection's row of `scales` (ops::BlockMoeWeights::expertScales, F32
+// [3][experts]); 1 for a shared slice (ids `experts` on).
+inline float moe_expert_scale(device const float *scales, uint expert, uint experts, uint projection) {
+  return expert < experts ? scales[projection * experts + expert] : 1.0f;
 }

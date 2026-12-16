@@ -31,7 +31,8 @@ static_assert(sizeof(GDNPrefillParams) == 4,
 // out_proj input columns: without it a key head's value heads stay adjacent
 // (head h at h); with it, the tiled order of GGUFs puts head h at
 // (h % heads per key) * key heads + h / heads per key. GDN_SIGMOID_GATE gates
-// the normalized output by sigmoid(z) (Qwen3.8-Flash-Next) instead of silu(z).
+// the normalized output by sigmoid(z) (the Qwen4 architecture) instead of
+// silu(z).
 #define GDN_TILED_HEADS 1u
 #define GDN_SIGMOID_GATE 2u
 struct GDNGatePrefillParams {
@@ -85,8 +86,8 @@ struct GDNDecodeBatchParams {
   uint32_t pending_path[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(GDNDecodeBatchParams) == 112,
-              "GDN decode parameters are 112 bytes on both sides");
+static_assert(sizeof(GDNDecodeBatchParams) == 32 + 20 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "GDN decode parameters are the same size on both sides");
 
 // A fold of the first `rows` rows of a lane's accepted path of its step alone
 // (GDN::addFold): the state cells' strides, as in GDNDecodeBatchParams; the

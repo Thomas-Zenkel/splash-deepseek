@@ -1,4 +1,5 @@
 #include "engine/Engine.hpp"
+#include "Checked.hpp"
 #include "engine/EngineAllocate.hpp"
 
 #include <algorithm>
@@ -10,6 +11,13 @@
 #include <utility>
 
 namespace splash::engine {
+namespace {
+
+uint32_t kvBlocksFor(uint64_t tokens) noexcept {
+  return static_cast<uint32_t>((tokens + KvCache::pageTokens - 1) / KvCache::pageTokens);
+}
+
+} // namespace
 
 bool Engine::holdsBack(std::optional<uint64_t> refused) const {
   if (!refused)
@@ -29,6 +37,9 @@ ResourceWaitSnapshot Engine::resourceWaitSnapshot(double now) const {
       ++result.restoring;
       continue;
     }
+    if (const double deadline = resourceDeadline(active); deadline > 0.0 && !active.resourceWait.diskQuota)
+      result.stalledWaitMilliseconds =
+          std::max(result.stalledWaitMilliseconds, now + config_.resourceWaitTimeoutMilliseconds - deadline);
     const bool waiting = scheduler_.phase(id) == Phase::WaitingResources;
     // Requests the latest admission pass held back, in any phase, while the
     // request they wait behind is still refused.
@@ -73,12 +84,15 @@ KvMode Engine::placement(const Request &active) const {
   // a Resident start may take as well, so they count for neither.
   const SpillGeometry &geometry = spill.geometry;
   const uint64_t id = active.request.id;
-  const auto pages = static_cast<uint32_t>((tokens + KvCache::pageTokens - 1) / KvCache::pageTokens);
+  const uint32_t pages = kvBlocksFor(tokens);
   const uint64_t resident = geometry.residentBytes(tokens);
   const uint64_t peak = geometry.spillFloorBytes(tokens) +
                         std::max(model_.stagingShortfall(id, pages), model_.hotFloorShortfall(std::span(&id, 1)));
   if (resident <= peak)
     return KvMode::Resident;
+  // A start its images would refuse in memory spills.
+  if (imagesFit(active, active.admissionProbe ? active.admissionProbe->cachedTokens() : 0))
+    return KvMode::Spill;
   // Its Resident KV beside what the lanes still grow into, from what a
   // start may take: the room, what lands, the cache, the pools that cost
   // only their rebuild and the releases of Spill lanes of its priority or a
@@ -89,7 +103,7 @@ KvMode Engine::placement(const Request &active) const {
 }
 
 Engine::ResidentRoom Engine::residentRoom(const Request &active, const ClaimSpec &spec, uint64_t tokens) const {
-  const auto pages = static_cast<uint32_t>((tokens + KvCache::pageTokens - 1) / KvCache::pageTokens);
+  const uint32_t pages = kvBlocksFor(tokens);
   // Its pages less the restored chain's pages in memory, which its start
   // takes in place; the claim keeps that chain for the start to reuse.
   // Counted as the claims take it: its KV and the lanes' Full pages from the
@@ -103,7 +117,7 @@ Engine::ResidentRoom Engine::residentRoom(const Request &active, const ClaimSpec
   // refused lone starts the plan's context held.
   RestoredChains own;
   uint32_t held = 0;
-  if (active.admissionProbe && !active.skipCache) {
+  if (active.admissionProbe) {
     const std::span<const uint64_t> chain = active.admissionProbe->restoredChain();
     own.add(chain);
     held = cache_.residentChainPages(chain);
@@ -126,12 +140,59 @@ Engine::ResidentRoom Engine::residentRoom(const Request &active, const ClaimSpec
 
 uint64_t Engine::laneDemandBytes() const {
   const LaneDemand lanes = laneDemand();
-  return uint64_t{lanes.fullPages} * cache_.bytesPerPage(kv::PageForm::Full) + lanes.bytes;
+  return uint64_t{lanes.fullPages} * cache_.bytesPerBlock() + lanes.bytes;
 }
 
-Engine::LaneDemand Engine::laneDemand() const {
+StartExchange Engine::startExchange(const Request &start) {
+  // A queued start may have arrived or been suspended since the last host pass.
+  if (std::exchange(refreshBeforeExchange_, false))
+    refreshWantedChains();
+  const LaneDemand lanes = laneDemand(true);
+  const uint64_t tokens = projectedTokens(start) + model::ExecutionLimits::speculativeScratchTokens;
+  const uint32_t blocks = kvBlocksFor(tokens);
+  const auto &probe = start.admissionProbe;
+  const uint32_t held = probe ? cache_.residentChainPages(probe->restoredChain()) : 0;
+  // Count all lanes together so a partial extent can serve more than one. Only the additional
+  // whole extents and the new prompt's replay state have to be paid for now.
+  const uint64_t peerKv = cache_.growthNeed(lanes.fullPages).bytes;
+  Need projected = cache_.growthNeed(lanes.fullPages + (blocks - std::min(blocks, held)));
+  const uint32_t restored = probe ? probe->cachedTokens() : 0;
+  const bool capture = promptReplayBoundary(start) > restored;
+  const uint64_t replay = capture
+                              ? model_.idleBufferBytes(1, true, false) - model_.idleBufferBytes(0, true, false)
+                              : 0;
+  // Admission covers the full projection. Without a writable tier a cold
+  // lane can recycle window units as it advances. A restore may need a shared
+  // tail, and a spent write budget can refill while the lane is running.
+  const bool fullyPooled = projected.bytes == peerKv && !replay;
+  uint64_t startKv = projected.bytes;
+  if (const auto &window = cache_.windowPolicy(); window && !restored && !cache_.kvTierWritable()) {
+    const uint32_t floor = kvWindowFloorBlocks(window->windowPages, kvBlocksFor(model_.commandLimits().commandRows));
+    if (blocks > floor)
+      startKv = cache_.growthNeed(lanes.fullPages + blocks, lanes.fullPages + floor).bytes;
+  }
+  const uint64_t prepay = startKv - peerKv + replay;
+  projected.bytes = saturatingAdd(projected.bytes, saturatingAdd(lanes.bytes, replay));
+  projected.afterStart = true;
+  // A peer's projected extent does not yet exist. Only pages already here count toward in-place reuse.
+  const uint64_t available = (held + cache_.growthPages(0)) * KvCache::pageTokens;
+  const uint64_t first = start.exactTokens.size() + model::ExecutionLimits::targetVerifyRows;
+  using Reuse = StartExchange::Reuse;
+  const Reuse pooled = fullyPooled && tokens <= available            ? Reuse::FullProjection
+                       : restored && !capture && first <= available ? Reuse::RestoredPrompt
+                                                                     : Reuse::None;
+  return {.projected = projected, .prepayBytes = prepay, .pooled = pooled};
+}
+
+bool Engine::pooledStartFits(const Request *start, const ClaimSpec &spec, ClaimId claim) {
+  if (!start || governor().admits(spec.cls) || model_.startStateBytes() ||
+      model_.idleBufferBytes(0, false, false) == model_.idleBufferBytes(0, true, false))
+    return true;
+  return governor().fitsInCache(spec, startExchange(*start), 0, claim);
+}
+
+Engine::LaneDemand Engine::laneDemand(bool withScratch) const {
   const SpillGeometry &geometry = config_.spill.geometry;
-  const auto pages = [](uint64_t tokens) { return (tokens + KvCache::pageTokens - 1) / KvCache::pageTokens; };
   LaneDemand demand;
   // The lanes that read spilled KV, those holding Index pages: those
   // without their floor of the hot block cache yet lack it once for them
@@ -148,8 +209,10 @@ Engine::LaneDemand Engine::laneDemand() const {
       if (prefill)
         demand.bytes += model_.stagingShortfall(id, nextCommandPages(peer));
     }
-    const uint64_t projection = projectedTokens(peer);
+    const uint64_t projection =
+        projectedTokens(peer) + (withScratch ? model::ExecutionLimits::speculativeScratchTokens : 0);
     const uint64_t held = kvCapacity(id);
+    const uint32_t heldBlocks = kvBlocksFor(held);
     if (peer.kvMode == KvMode::Spill) {
       // Its floor grows, up to its projection. But a prefill command writes
       // its rows to Full pages, which no release returns until their copies
@@ -160,13 +223,13 @@ Engine::LaneDemand Engine::laneDemand() const {
       // in its prefill. A decode step adds a page as its tail window lets go
       // of one whose copy landed long since, which keeps the floor's count.
       const uint64_t command =
-          prefill ? std::max<uint64_t>(nextCommandPages(peer), pages(held)) - pages(held) : 0;
+          prefill ? std::max(nextCommandPages(peer), heldBlocks) - heldBlocks : 0;
       const uint64_t floor = geometry.spillFloorBytes(held + command * KvCache::pageTokens);
       const uint64_t projected = geometry.spillFloorBytes(projection);
       demand.fullPages += static_cast<uint32_t>(command);
       demand.bytes += projected > floor ? projected - floor : 0;
-    } else if (pages(projection) > pages(held)) {
-      demand.fullPages += static_cast<uint32_t>(pages(projection) - pages(held));
+    } else if (const uint32_t blocks = kvBlocksFor(projection); blocks > heldBlocks) {
+      demand.fullPages += blocks - heldBlocks;
     }
   }
   demand.bytes += model_.hotFloorShortfall(readers);
@@ -183,8 +246,8 @@ std::optional<RequestPriority> Engine::highestLanePriority() const {
 
 MemoryGovernor &Engine::governor() const { return *config_.governor; }
 
-std::array<uint32_t, 3> Engine::heldPages(const Request &active) const {
-  return active.claim.id ? governor().heldPages(active.claim.id) : std::array<uint32_t, 3>{};
+std::array<uint32_t, kv::kPageForms> Engine::heldPages(const Request &active) const {
+  return active.claim.id ? governor().heldPages(active.claim.id) : std::array<uint32_t, kv::kPageForms>{};
 }
 
 void Engine::syncClaims(double now) {
@@ -209,6 +272,9 @@ void Engine::syncClaims(double now) {
                              wait.allocationFailure == metal::AllocationFailure::HostPressure && retried &&
                              (deadline <= 0.0 || now < deadline);
     ledger.setHostRefusedWaiting(active.claim.id, hostRefused);
+    // It waits for memory, retried now or not, held room or not (/status).
+    ledger.setWaitsForMemory(active.claim.id, !active.finalized && wait.startedMilliseconds && !wait.passedOver &&
+                                                  wait.reason != StateFailure::ConcurrencyLimit && !wait.diskQuota);
     // A lane that sent tokens waits in its next decode gap.
     active.gapSince.claimWaited =
         active.gapSince.claimWaited || ((waiting || hostRefused) && active.lastTokenMilliseconds);
@@ -254,7 +320,7 @@ uint64_t Engine::copyDemandBytes() const {
   // and the cache a burst left would hold the store at its floor. Waiting
   // claims add nothing: write-behind stops whenever one waits.
   const MemoryLedger &ledger = memory.ledger();
-  return std::max(2 * pages * cache_.bytesPerPage(kv::PageForm::Full),
+  return std::max(2 * pages * cache_.bytesPerBlock(),
                   std::min(ledger.growthLackBytes(), ledger.largestGrowthUnit()));
 }
 
@@ -264,7 +330,7 @@ uint32_t Engine::nextCommandPages(const Request &active) const {
       scheduler_.phase(id) == Phase::Prefill
           ? std::min<uint64_t>(scheduler_.promptProcessed(id) + model_.commandLimits().commandRows, active.promptTokens)
           : active.exactTokens.size() + model::ExecutionLimits::targetVerifyRows;
-  return static_cast<uint32_t>((end + KvCache::pageTokens - 1) / KvCache::pageTokens);
+  return kvBlocksFor(end);
 }
 
 uint64_t Engine::readsShortfall(std::span<const uint64_t> lanes) const {
@@ -336,10 +402,13 @@ Engine::SpillAdmission Engine::admitSpill(Request &active, bool resuming, uint64
     }
     return *memory.admission;
   };
-  // A start refused names what memory does not hold of it, where memory was
-  // asked.
+  // A start refused names what memory does not hold of it, and the prompt
+  // tokens memory holds it, where memory was asked.
   const auto shortfall = [&](const InMemory &memory) {
     return memory.room ? "; " + memoryShortfall(active, memory.room) : std::string();
+  };
+  const auto memoryFits = [](const InMemory &memory) {
+    return memory.room ? promptTokensHeld(memory.room->heldTokens) : 0;
   };
   // A resume goes on spilling whatever the tier and the write budget: its
   // writes are in use, and pages a closed tier does not take stay Full.
@@ -360,7 +429,9 @@ Engine::SpillAdmission Engine::admitSpill(Request &active, bool resuming, uint64
                         static_cast<uint32_t>(std::lround(std::max(0.0, admitted - now) / 1000.0))});
       } else {
         ++counters_.spill.refusedClosed;
-        settle(active, {LaneOutcome::CapacityExhausted, reason + "which takes no writes" + shortfall(memory)});
+        settle(active, {.outcome = LaneOutcome::CapacityExhausted,
+                        .message = reason + "which takes no writes" + shortfall(memory),
+                        .capacity = {CapacityLimit::ClosedDisk, memoryFits(memory)}});
       }
       return SpillAdmission::Settled;
     }
@@ -373,9 +444,11 @@ Engine::SpillAdmission Engine::admitSpill(Request &active, bool resuming, uint64
   if (room >= uint64_t{spillPages(active, copies.copied)} + copies.unheld)
     return SpillAdmission::Commit;
   // Short of its projection, a start goes on in memory where memory allows,
-  // as without the SSD cache, unless every request spills.
+  // as without the SSD cache, unless every request spills or its images
+  // would refuse it there (placement).
   InMemory memory;
-  if (!resuming && !config_.spill.always) {
+  if (!resuming && !config_.spill.always &&
+      !imagesFit(active, active.admissionProbe ? active.admissionProbe->cachedTokens() : 0)) {
     memory = inMemory(active, spec);
     if (memory.admission)
       return goInMemory(memory);
@@ -407,18 +480,26 @@ Engine::SpillAdmission Engine::admitSpill(Request &active, bool resuming, uint64
     endAtLength(active);
   } else {
     ++counters_.spill.refusedQuota;
-    settle(active, {LaneOutcome::KvDiskQuota,
-                    "this request's KV needs needed_bytes=" +
-                        std::to_string(needed * geometry.slotBytes) +
-                        " of the SSD cache, which may hold active_limit_bytes=" +
-                        std::to_string(activeLimitBytes) +
-                        " of active KV now (--max-cache-disk and the volume's free space)" + shortfall(memory)});
+    // Alone, the quota holds a request of fewer tokens than its pages and
+    // the restored chain's it counts already hold: a token past them takes
+    // a page.
+    const uint64_t quotaTokens = (activeLimitBytes / geometry.slotBytes + counted) * KvCache::pageTokens;
+    settle(active, {.outcome = LaneOutcome::KvDiskQuota,
+                    .message = "this request's KV needs needed_bytes=" + std::to_string(needed * geometry.slotBytes) +
+                               " of the SSD cache, which may hold active_limit_bytes=" +
+                               std::to_string(activeLimitBytes) +
+                               " of active KV now (--max-cache-disk and the volume's free space)" + shortfall(memory),
+                    .capacity = {CapacityLimit::DiskQuota,
+                                 static_cast<uint32_t>(std::min<uint64_t>(quotaTokens ? quotaTokens - 1 : 0,
+                                                                          std::numeric_limits<uint32_t>::max()))}});
   }
   return SpillAdmission::Settled;
 }
 
 void Engine::waitForResources(Request &active, double now, const Denial &denial) {
   active.refusedResources = true;
+  if (!denial.diskQuota)
+    noteMemoryWait(active);
   scheduler_.waitForResources(active.request.id);
   deferResourceRetry(active, now, denial);
   const std::optional<RequestPriority> highest = highestLanePriority();
@@ -431,8 +512,7 @@ bool Engine::competesForQuota(const Request &active) const {
   if (active.lane)
     return cache_.holdsActiveKvQuota(active.request.id);
   return (active.placement && *active.placement == KvMode::Spill) ||
-         (active.admissionProbe && !active.skipCache &&
-          cache_.restoreTakesQuota(active.admissionProbe->restoredChain()));
+         (active.admissionProbe && cache_.restoreTakesQuota(active.admissionProbe->restoredChain()));
 }
 
 bool Engine::convertToSpill(Request &active) {
@@ -451,10 +531,6 @@ bool Engine::spillingPrompt() const {
     const auto &[id, active] = entry;
     return active.lane && active.kvMode == KvMode::Spill && scheduler_.phase(id) == Phase::Prefill;
   });
-}
-
-bool Engine::laneInService() const {
-  return std::any_of(requests_.begin(), requests_.end(), [](const auto &entry) { return entry.second.lane.has_value(); });
 }
 
 SpilledExtents Engine::landedExtents() const {
@@ -706,11 +782,12 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
   const auto reserve = [&](size_t index) {
     const uint32_t tokens = boundaries[index].tokens;
     const StateClass kind = stateClass(index);
-    if (kind == StateClass::InUse && !states.empty() && boundaries[index - 1].disposable) {
-      // The prompt's replay point keeps the checkpoint captured before it
-      // beside buffers of its own, in its claim. Refused the pool and the
-      // admission, it takes that checkpoint's buffers, as it takes its
-      // lane's after a command: nothing is freed for it.
+    if (keepsCheckpoint(active, boundaries[index]) && !states.empty() && boundaries[index - 1].disposable) {
+      // The prompt's replay point and the head's state keep the checkpoint
+      // captured before them beside buffers of their own, in their claim.
+      // Refused the pool and the admission, each takes that checkpoint's
+      // buffers, as it takes its lane's after a command: nothing is freed
+      // for it.
       std::shared_ptr<StateReservation> buffers;
       static_cast<void>(allocate(
           [&] {
@@ -741,13 +818,13 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
   for (size_t index = active.stateBoundaryCursor;
        index < boundaries.size() && boundaries[index].tokens <= end; ++index) {
     const uint32_t tokens = boundaries[index].tokens;
-    // Published, every state but the prompt's replay point retires the
-    // checkpoint before it (apply): a checkpoint the command passes on its
-    // way to such a state is not captured, and that state takes buffers of
-    // its own class.
+    // Published, every state but the prompt's replay point and the head's
+    // retires the checkpoint before it (apply, keepsCheckpoint): a
+    // checkpoint the command passes on its way to such a state is not
+    // captured, and that state takes buffers of its own class.
     const bool passed = boundaries[index].disposable && index + 1 < boundaries.size() &&
                         boundaries[index + 1].tokens <= end &&
-                        stateClass(index + 1) != StateClass::InUse;
+                        !keepsCheckpoint(active, boundaries[index + 1]);
     if (!passed && !reserve(index))
       return tokens - start;
     if (tokens == end)
@@ -798,14 +875,35 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
   const uint32_t output = active.outputLimit - (held - active.promptTokens);
   if (page - held > std::min(model::ExecutionLimits::targetVerifyRows, output))
     return;
+  // In one attempt a reply at the wall keeps no state. The claim spares the
+  // running lanes' recovery points (pinned), which the cache's order gives
+  // up before an idle conversation's lost state, so that an optional capture
+  // takes no lane's way back; and it walks once a page.
+  // A reply just one page past a resident prompt state saves only that
+  // page. Use available buffers, but do not trade the prompt's earlier
+  // recovery point for it. A later reply page makes its own attempt.
+  const uint32_t prompt = promptReplayBoundary(active);
+  const bool preserve = page == uint64_t{prompt} + KvCache::pageTokens &&
+                        cache_.stateResident(active.replayPoint.block()) &&
+                        cache_.checkpointBeforePrompt(active.request.id, prompt);
+  const bool claims = !preserve && active.captureRefusedAt != page;
+  std::vector<CompositeStateLease> recoveryPoints;
+  for (const auto &[_, lane] : requests_)
+    if (claims && lane.lane && !lane.finalized && lane.latestCheckpoint)
+      if (std::optional<CompositeStateLease> pin = cache_.pinState(lane.latestCheckpoint.kvBlock))
+        recoveryPoints.push_back(std::move(*pin));
   std::shared_ptr<StateReservation> buffers;
-  static_cast<void>(allocate(
+  const auto attempt = allocate(
       [&] {
         metal::AllocationFailure refusal = metal::AllocationFailure::None;
         buffers = model_.reserveState(active.request.id, page, refusal);
         return StateBuffers{.ok = buffers != nullptr, .allocationFailure = refusal};
       },
-      stateClaim(active, StateClass::Checkpoint, supersedes), Refusal::SettledOnce));
+      stateClaim(active, StateClass::Checkpoint, supersedes), claims ? Refusal::Settled : Refusal::SettledOnce);
+  active.captureRefusedAt = claims && !buffers ? page : active.captureRefusedAt;
+  if (!buffers && attempt.denial.allocationFailure == metal::AllocationFailure::HostPressure &&
+      governor().admits(ClaimClass::Floor) && uncontended(active.request.id) && active.kvMode == KvMode::Resident)
+    buffers = model_.borrowReply(active.request.id);
   if (buffers) {
     states.push_back({page, std::move(buffers)});
     captures.push_back({page});
@@ -874,13 +972,27 @@ void Engine::ClaimHandle::reset() noexcept {
 
 ClaimRank Engine::rankOf(const Request &active) const {
   const Phase phase = scheduler_.phase(active.request.id);
+  const uint64_t order = scheduler_.submissionOrder(active.request.id);
+  const uint64_t earliness = std::numeric_limits<uint64_t>::max() - order;
   return {.priority = static_cast<uint8_t>(static_cast<uint8_t>(RequestPriority::Background) -
                                            static_cast<uint8_t>(active.request.priority)),
-          // At equal priority, prefer uninterrupted streaming over less
-          // replay work.
+          // Once a request has waited for memory, it and those submitted
+          // before it are served in arrival order, and none of them yields to
+          // one submitted later: a request yields only to work ahead of it,
+          // which ends, so none waits behind later ones for ever. Ranked by
+          // work alone, the 48g's go-back yielded to each of the other
+          // conversation's turns sent after it.
+          .queued = queuedThrough_ && order <= *queuedThrough_ ? earliness : 0,
+          // At equal priority otherwise, prefer uninterrupted streaming over
+          // less replay work: the first yield costs the least work.
           .decoding = phase == Phase::Decode || phase == Phase::WaitingMask,
           .completedTokens = completedTokens(active),
-          .earliness = std::numeric_limits<uint64_t>::max() - scheduler_.submissionOrder(active.request.id)};
+          .earliness = earliness};
+}
+
+void Engine::noteMemoryWait(Request &active) {
+  active.waitedForMemory = true;
+  queuedThrough_ = std::max(queuedThrough_.value_or(0), scheduler_.submissionOrder(active.request.id));
 }
 
 ClaimSpec Engine::claimFor(const Request &active, ClaimClass cls) const {
@@ -894,8 +1006,8 @@ ClaimSpec Engine::claimFor(const Request &active, ClaimClass cls) const {
 bool Engine::yieldsBefore(const Request &a, const Request &b) const {
   const ClaimRank left = rankOf(a);
   const ClaimRank right = rankOf(b);
-  return std::tie(left.priority, left.decoding, left.completedTokens) <
-         std::tie(right.priority, right.decoding, right.completedTokens);
+  return std::tie(left.priority, left.queued, left.decoding, left.completedTokens) <
+         std::tie(right.priority, right.queued, right.decoding, right.completedTokens);
 }
 
 const Engine::Request *Engine::laneToYield() const {
@@ -942,17 +1054,36 @@ bool Engine::anotherResident(uint64_t requestId) const {
   });
 }
 
+// A command between passes, a queued request and a suspended one all
+// have a claim on the room the running lane could otherwise reuse.
+bool Engine::uncontended(uint64_t requestId) const {
+  if (passCommand_.active())
+    return false;
+  return std::none_of(requests_.begin(), requests_.end(), [&](const auto &entry) {
+    return entry.first != requestId && !entry.second.finalized;
+  });
+}
+
 Engine::Verdict Engine::judge(const Denial &denial, uint64_t requestId) const {
   if (denial.pending)
     return Verdict::Wait;
   // Pages held by resident lanes come back when they finish, and memory the
   // host refuses when its pressure lifts. Alone, its claim took what the
-  // order gives (ClaimSpec::lone): it fails only once no write is in flight
-  // either, nothing else holding memory it could get.
+  // order gives (ClaimSpec::lone): it fails only once no write and no
+  // restore is in flight either, nothing else holding memory it could get.
+  // A restore holds its chain's pages until it lands: those another start's
+  // refused attempt left in flight kept the cache out of this one's reach,
+  // and two starts at once each gave up the prefix the other's reads held.
   if (anotherResident(requestId) ||
       denial.allocationFailure == metal::AllocationFailure::HostPressure)
     return Verdict::Yield;
-  return cache_.writesInFlight() ? Verdict::Wait : Verdict::Fail;
+  // Refused after a count that met its need, it waits for its retry, whose
+  // free() counts afresh and takes what it finds: its failure is a count
+  // that falls short. Failed at once, the 48g's go-back of 50,924 tokens
+  // ended beside another conversation's 110,528 cached tokens it could have
+  // taken. The resource wait bounds the retries.
+  return denial.metRefused || cache_.writesInFlight() || cache_.transfersInFlight() ? Verdict::Wait
+                                                                                    : Verdict::Fail;
 }
 
 ReleaseRule Engine::EngineVictims::releaseRule(const VictimQuery &query) const {
@@ -973,7 +1104,7 @@ ReleaseRule Engine::EngineVictims::releaseRule(const VictimQuery &query) const {
   // chain its admission probe restores in place.
   ReleaseRule rule{.takesFrom = releasable};
   const auto claimant = engine.requests_.find(query.requestId);
-  if (claimant != engine.requests_.end() && claimant->second.admissionProbe && !claimant->second.skipCache &&
+  if (claimant != engine.requests_.end() && claimant->second.admissionProbe &&
       (query.kept || claimant->second.kvMode == KvMode::Resident))
     rule.kept = claimant->second.admissionProbe->restoredChain();
   return rule;
@@ -1235,9 +1366,10 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
     return {FreeOutcome::Met, freed};
   }
   case VictimKind::PassCommand:
-    // The buffers its captures held. Settling here would change the ledger
-    // inside its own free() (settleEndedBetweenPasses).
-    static_cast<void>(engine.passCommand_.yield());
+    // The buffers its captures held, for work that supersedes it. Settling
+    // here would change the ledger inside its own free()
+    // (settleEndedBetweenPasses).
+    static_cast<void>(engine.passCommand_.yield(true));
     return {.outcome = FreeOutcome::Met,
             .nowBytes = releaseIdle(keepLaneStart),
             .stateBuffers = victim.stateBuffers};
@@ -1249,14 +1381,20 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
   return {};
 }
 
-std::array<uint32_t, 3> Engine::EngineVictims::movesInto(const VictimQuery &query) const {
-  // Released for the claim's bytes first, those free Index pages left the
-  // release only the runway, and a lone lane's growth at the wall ended at
-  // its length.
-  std::array<uint32_t, 3> pages{};
-  if (query.need.pages && query.need.form == kv::PageForm::Full &&
-      std::ranges::any_of(releases(query), [](const Victim &unit) { return unit.pages != 0; }))
-    pages[static_cast<size_t>(kv::PageForm::Index)] = engine_.cache_.inPlaceIndexPages(query.need.pages);
+std::array<uint32_t, kv::kPageForms> Engine::EngineVictims::movesInto(const VictimQuery &query) const {
+  // The free Index pages that a release in place the claim counts, or the
+  // claimant's own next page, moves into: a Spill lane's next page moves its
+  // oldest pages into free Index pages, where a Resident lane's takes a Full
+  // page any extent gives. Taken for the claim's bytes first, they left the
+  // release only the runway, and a lone lane at the wall ended at its length
+  // (16 of 400 tokens where a reply's capture took them).
+  std::array<uint32_t, kv::kPageForms> pages{};
+  const auto claimant = engine_.requests_.find(query.requestId);
+  const bool spills = claimant != engine_.requests_.end() && claimant->second.lane &&
+                      claimant->second.kvMode == KvMode::Spill;
+  if (spills || (query.need.pages && query.need.form == kv::PageForm::Full &&
+                 std::ranges::any_of(releases(query), [](const Victim &unit) { return unit.pages != 0; })))
+    pages[static_cast<size_t>(kv::PageForm::Index)] = engine_.cache_.inPlaceIndexPages(std::max(query.need.pages, 1U));
   return pages;
 }
 
@@ -1270,6 +1408,7 @@ void Engine::suspendLane(Request &active, uint64_t workEnd, metal::AllocationFai
   if (scheduler_.phase(active.request.id) == Phase::Decode)
     active.suspendedWithAnchor =
         scheduler_.decodeStage(active.request.id) == DecodeStage::Regular;
+  active.replayCountEnd = std::max(active.replayCountEnd, static_cast<uint32_t>(completedTokens(active)));
   vacateLane(active, true);
   active.resumeKvTargetTokens = workEnd;
   active.replayTokens = static_cast<uint32_t>(active.exactTokens.size());
@@ -1280,6 +1419,7 @@ void Engine::suspendLane(Request &active, uint64_t workEnd, metal::AllocationFai
 void Engine::suspendForGrowth(Request &active, uint64_t workEnd,
                               metal::AllocationFailure failure, double now) {
   suspendLane(active, workEnd, failure, StateFailure::MemoryPressure, now);
+  noteMemoryWait(active);
   // Resident lanes drain before admission resumes. Growth the host refused
   // resumes when its pressure lifts; any other limit only once memory is
   // freed, so it counts as a failure the drain waits out.
@@ -1288,8 +1428,7 @@ void Engine::suspendForGrowth(Request &active, uint64_t workEnd,
   ++counters_.resourceSuspensions;
 }
 
-void Engine::collectLandings(double now) {
-  static_cast<void>(now);
+void Engine::collectLandings(double) {
   if (pending_)
     throw std::logic_error("memory landings collected while a command is in flight");
   if (cache_.pollTransfers()) {
@@ -1299,13 +1438,25 @@ void Engine::collectLandings(double now) {
   }
   spillLanded(true);
   governor().ledger().setLanes(laneDemandBytes(), highestLanePriority());
+  governor().setReleased(weights_ && idle() && !weights_->held() && !weights_->restoring());
+  // A host pass may spare the last paid reply until a request arrives.
+  if (idleReply_) {
+    if (idle() && (!weights_ || weights_->held()) && governor().canKeepIdleReply(idleReply_->bytes) &&
+        cache_.wantIdleReply(*idleReply_))
+      return;
+    idleReply_.reset();
+  }
+  refreshWantedChains();
+}
+
+void Engine::refreshWantedChains() {
   // The chains requests without a lane restore once they start: admission's
   // probes brought up to date, and for those it has not probed, probes of
   // this pass alone.
   std::vector<CacheProbe> probes;
   std::vector<std::span<const uint64_t>> chains;
   for (auto &[_, active] : requests_) {
-    if (active.lane || active.finalized || active.skipCache)
+    if (active.lane || active.finalized)
       continue;
     if (active.admissionProbe) {
       cache_.refresh(*active.admissionProbe, active.exactTokens, promptIdentity(active.request));
