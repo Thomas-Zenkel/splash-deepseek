@@ -207,6 +207,9 @@ void testServerCommandLines(const char *path) {
       {"expert_memory_off", [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
       // Auto is the engine's default, which the server leaves out.
       {"expert_memory_auto", [](NativeArguments &) {}},
+      {"route_prior", [](NativeArguments &read) { read.routePrior = {0.1f, 2}; }},
+      // No prior is the engine's default, which the server leaves out.
+      {"route_prior_default", [](NativeArguments &read) { read.routePrior = {0.0f, 0}; }},
       {"sparse_kv_memory", [](NativeArguments &read) { read.sparseKvMemory = 1200 * (kGiB >> 10); }},
   };
   // Every field but the model inspected from the directory, whose RoPE
@@ -229,7 +232,8 @@ void testServerCommandLines(const char *path) {
            read.preventIdleSleep == meant.preventIdleSleep &&
            read.neuralEngine == meant.neuralEngine && read.recalibrateAne == meant.recalibrateAne &&
            read.pleMemory == meant.pleMemory && read.pleFileCache == meant.pleFileCache &&
-           read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
+           read.expertMemory == meant.expertMemory && read.routePrior == meant.routePrior &&
+           read.sparseKvMemory == meant.sparseKvMemory &&
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
            read.weights == meant.weights && read.lanes == meant.lanes;
@@ -367,6 +371,10 @@ void testRefusals() {
             "--expert-memory requires a positive byte count, auto or off");
   for (const char *size : {"0", "off", "1200M", ""})
     refuses({"auto", "auto", "--sparse-kv-memory", size}, "--sparse-kv-memory requires a positive byte count or auto");
+  for (const char *prior : {"1", "1.5", "-0.1", "nan", "inf", "low", ""})
+    refuses({"auto", "auto", "--route-prior", prior}, "--route-prior requires a number in [0, 1)");
+  for (const char *ranks : {"-1", "1.5", "two", ""})
+    refuses({"auto", "auto", "--route-protect", ranks}, "--route-protect requires a nonnegative integer");
   for (const char *spill : {"never", "auto", ""})
     refuses({"auto", "auto", "--kv-spill", spill}, "--kv-spill requires always");
   refuses({"auto", "auto", "--kv-window-trim", "off"}, "unexpected argument --kv-window-trim");

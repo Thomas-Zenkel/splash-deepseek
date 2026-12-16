@@ -180,6 +180,16 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
                                               : model::TableFileCache::Off;
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
+    } else if (option == "--route-prior") {
+      double prior = 0.0;
+      if (!parseFinite(value, prior) || prior < 0.0 || prior >= 1.0)
+        throw UsageError("--route-prior requires a number in [0, 1)");
+      result.routePrior.prior = static_cast<float>(prior);
+    } else if (option == "--route-protect") {
+      const char *last = value.data() + value.size();
+      const auto [end, error] = std::from_chars(value.data(), last, result.routePrior.protectedRanks);
+      if (error != std::errc{} || end != last)
+        throw UsageError("--route-protect requires a nonnegative integer");
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))

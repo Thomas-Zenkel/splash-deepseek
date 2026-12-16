@@ -60,6 +60,8 @@ struct ModelLoadOptions final {
   // Whether the store's streamed layouts share uniform slots
   // (ExpertStoreOptions::uniformSlots).
   bool expertUniformSlots = false;
+  // The expert store's routing prior (ExpertStoreOptions::routePrior).
+  ops::MoeRoutePrior expertRoutePrior;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
 };

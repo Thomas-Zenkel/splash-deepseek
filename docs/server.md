@@ -230,6 +230,8 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. DeepSeek-V4.1-Flash's Engram tables always stream this way, and `off` is refused. See [PLE table streaming](#ple-table-streaming). |
 | `--ple-file-cache` | `auto` | A streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B), MLX or GGUF: `on` reads its rows through the macOS file cache while macOS reports normal memory pressure, `auto` only a table with separate code, scale and bias planes on a Mac of 48 GB or more, while its file cache is also above its floor, and as `off` otherwise, so that a row read before, by this server or an earlier one, is a copy of its kept pages instead of SSD reads (three a row of an MLX checkpoint, one of a GGUF); the pages are outside `--max-memory`, macOS takes them back as other file pages, and they are dropped under memory pressure. `off` reads every row uncached. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
+| `--route-prior` | `0` | MoE targets whose routed experts stream and whose router is biased (DeepSeek-V4.1): what each generated token's routing adds to the score of every expert the store holds, below 1, so that close choices take an expert in memory instead of reading one from the SSD; the weights stay the experts' own, and prompts route exactly. See [streamed experts](#streamed-experts). |
+| `--route-protect` | `0` | The highest-scoring experts of each token, this many, that `--route-prior` leaves as exact routing picks them. |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights and the cache. See [weight loading](internals.md#weight-loading). |
 | `--max-cache-disk` | `auto` | SSD quota for cached KV pages and states: `auto` follows the volume, a quarter of its free space beyond a floor of 10 GiB (5% of a volume under 200 GiB), at most 32 GiB; a size such as `16G` is held as given while the volume keeps that floor; `0` turns the cache off. Kept for the session, or across restarts with `--persistent-cache`. See [SSD cache](#ssd-cache). |
@@ -871,6 +873,17 @@ all does.
   weights and restored with them: its floor and staging, as the request
   waiting needs them; its elastic chunks come back afterwards as above, a
   chunk at a time ([Weight loading](internals.md#weight-loading)).
+- `--route-prior PRIOR` trades routing accuracy for SSD reads where a biased
+  router routes (DeepSeek-V4.1): each decode step's selection, and its
+  prediction of the next layer's routes, ranks every routed expert the store
+  holds by its score plus PRIOR (0 to below 1, the default 0 routes exactly),
+  so that a close choice takes an expert already in memory instead of one the
+  SSD would bring. The routing weights stay the selected experts' own, and a
+  prompt's chunks route exactly. `--route-protect RANKS` keeps each token's
+  RANKS highest-scoring experts as the exact routing picks them, the prior
+  choosing among the rest. With a prior a token's experts depend on what the
+  store holds, so greedy answers can differ between runs and from a run that
+  holds every expert.
 - `/status` reports the store under `streamed_experts`: its bytes at its cap
   and at its floor (`cap_bytes`, `floor_bytes`, counted as `--expert-memory`
   counts them), its live chunks and those at the cap (`chunks`,

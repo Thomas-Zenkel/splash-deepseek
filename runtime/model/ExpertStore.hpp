@@ -159,6 +159,11 @@ struct ExpertStoreOptions final {
   // (minimumBytes), which the memory plan takes where the sizes' would not
   // fit, at the cost of the bytes the smaller experts leave of their slots.
   bool uniformSlots = false;
+  // The prior a decode step's selection gives the experts a streamed block
+  // holds (--route-prior, --route-protect; ops::MoeRoutePrior), and its
+  // prediction of the next block's routes too: none by default, which
+  // keeps every selection exact. Only a biased selection takes one.
+  ops::MoeRoutePrior routePrior;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {

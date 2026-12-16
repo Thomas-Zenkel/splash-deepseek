@@ -396,10 +396,10 @@ struct ExpertStore::Impl {
     gguf::StreamedExperts experts;
     std::vector<uint32_t> slot; // each expert's, kNoSlot when not resident
     uint32_t resident = 0;      // the experts that have a slot
-    // Its router, shared-expert gate and selection bias (bind), which
-    // predict its routes.
+    // Its router, shared-expert gate, selection bias and slot table (bind),
+    // which predict its routes.
     ops::QuantizedSegment router, scalarGate;
-    metal::MetalBuffer selectionBias;
+    metal::MetalBuffer selectionBias, table;
   };
   // A step's tiles (ops::MoeLoadPart): the grouping's descriptors and count.
   struct PartTiles final {
@@ -554,6 +554,9 @@ struct ExpertStore::Impl {
   const ops::MoeShape shape;
   const Geometry geometry;
   const std::shared_ptr<SsdReaders> readers;
+  // A decode step's prior for the experts a streamed block holds
+  // (ExpertStoreOptions::routePrior).
+  ops::MoeRoutePrior routePrior;
   // What holds the sources open, and their checks (StreamedBlocks).
   std::shared_ptr<const void> files;
   std::vector<std::function<void()>> checks;
@@ -1313,6 +1316,13 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   Impl &impl = *impl_;
   const Geometry &geometry = impl.geometry;
   if (!options.memoryBytes || !impl.readers) throw std::invalid_argument("invalid expert store");
+  const ops::MoeRoutePrior &prior = options.routePrior;
+  if (prior.active() && !shape.selectionBias)
+    throw std::invalid_argument("a routing prior takes a MoE model whose router has a selection bias");
+  if (prior.prior < 0.0f || !(prior.prior < 1.0f) || prior.protectedRanks >= shape.expertsPerToken)
+    throw std::invalid_argument("a routing prior lies in [0, 1) and protects fewer ranks than a token routes (" +
+                                std::to_string(shape.expertsPerToken) + ")");
+  impl.routePrior = prior;
   impl.files = std::move(streamed.sources);
   impl.checks = std::move(streamed.checks);
   for (uint32_t block = 0; block < streamed.blocks.size(); ++block)
@@ -1534,14 +1544,16 @@ void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   weights.chunks = view.chunks;
   weights.slotTable = impl.backend.view(impl.tables, uint64_t{block} * impl.shape.experts * sizeof(uint32_t),
                                         uint64_t{impl.shape.experts} * sizeof(uint32_t));
+  streamed.table = weights.slotTable;
   weights.loadSlotTable = impl.backend.view(impl.loadTables,
                                             uint64_t{block} * impl.shape.experts * sizeof(uint32_t),
                                             uint64_t{impl.shape.experts} * sizeof(uint32_t));
   weights.slots = size.slots;
   // The experts of a size of one block stay in their slots: nothing loads
-  // them.
+  // them, and no prior favours them.
   weights.stream = impl.streams(block) ? this : nullptr;
   weights.streamBlock = block;
+  weights.routePrior = weights.stream ? impl.routePrior : ops::MoeRoutePrior{};
 }
 
 void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
@@ -1578,9 +1590,12 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     const ops::MoeBuffers &step = *parts.front().buffers;
     routed = {step.lanes, step.laneRows};
     const Impl::Block &next = impl.blocks[block + 1];
+    // As that block's own selection will route: a decode step's with the
+    // prior for the experts it holds now.
     ops::MoE::addRoutes(graph, step.input, next.router, next.scalarGate, next.selectionBias, impl.predictionScores,
                         impl.predictionRoutes, impl.predictionWeights, rows, shape,
-                        parts.front().plan->configuration().ggufRouterTile);
+                        parts.front().plan->configuration().ggufRouterTile,
+                        step.lanes ? impl.routePrior : ops::MoeRoutePrior{}, next.table);
   }
   // A cycle's loads keep the GPU awake: a decode step's come about every
   // millisecond and most end within one, about as long as an idle GPU takes

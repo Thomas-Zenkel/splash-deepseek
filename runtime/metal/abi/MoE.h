@@ -41,6 +41,19 @@ struct MoeBiasedRouteParams {
 static_assert(sizeof(MoeBiasedRouteParams) == 20,
               "biased MoE routing parameters are 20 bytes on both sides");
 
+// A biased selection that favours the experts a streamed block's slot table
+// holds (ops::MoeRoutePrior): from rank protected_ranks on, an expert the
+// table holds ranks by its score plus `prior`; the ranks before it, by the
+// scores alone. The routing weights are the selected experts' own.
+struct MoePriorRouteParams {
+  MoeBiasedRouteParams biased;
+  float prior;
+  uint32_t protected_ranks;
+};
+
+static_assert(sizeof(MoePriorRouteParams) == 28,
+              "prior MoE routing parameters are 28 bytes on both sides");
+
 // Every row carries top_k routed experts followed by the slices of the shared
 // expert, ids `experts` on, whose routing weight is the sigmoid of the
 // block's scalar gate or 1 (ops::MoeShape). Routes are sorted by expert into
@@ -172,7 +185,7 @@ inline uint32_t moe_end_tile(Count count, uint32_t tiles) {
 }
 
 // A slot-table entry (ops::BlockMoeWeights::slotTable) of an expert no slot
-// holds, which only the grouping reads.
+// holds, which the grouping and a prior selection (MoePriorRouteParams) read.
 #define MOE_SLOT_ABSENT 0x80000000u
 
 struct MoeGatherParams {

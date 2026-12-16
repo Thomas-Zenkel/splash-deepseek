@@ -261,6 +261,20 @@ struct MoeBuffers;
 class MoePlan;
 class MoeExpertStream;
 
+// A streamed block's prior for the experts it holds (BlockMoeWeights::
+// routePrior), which a decode step's biased selection adds to the score of
+// each expert its slot table holds, from rank protectedRanks on
+// (MoePriorRouteParams); the ranks before it, and the routing weights, are
+// the selection's own. It trades routing accuracy for SSD reads; zero
+// leaves the selection exact.
+struct MoeRoutePrior final {
+  float prior = 0.0f;
+  uint32_t protectedRanks = 0;
+
+  [[nodiscard]] constexpr bool active() const noexcept { return prior > 0.0f; }
+  bool operator==(const MoeRoutePrior &) const = default;
+};
+
 // The weights of one sparse MoE block, which the loaded model owns. The
 // router is a float segment in the format its checkpoint holds it (a GGUF's
 // F32 or BF16, which llama.cpp keeps unquantized, or a quantized tensor's
@@ -296,6 +310,9 @@ struct BlockMoeWeights final {
   ExpertChunks chunks = {};
   // A biased selection's bias (MoeShape::selectionBias), F32 [experts].
   metal::MetalBuffer selectionBias = {};
+  // A streamed block's prior for the experts its slot table holds, which a
+  // decode step's selection takes (MoE::addRouting); none for a prompt's.
+  MoeRoutePrior routePrior = {};
   // Views of the shared expert for a layer whose adapter updates it.
   Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
   bool sharedLora = false;
@@ -613,12 +630,15 @@ struct MoE final {
   // (unread without shape.selectionBias): the router's fp32
   // scores in `scores` (rows of shape.routerWidth()), then each row's top-k
   // experts and the shared slices with their routing weights in `selected`
-  // and `routingWeights` (shape.routesPerToken() per row).
+  // and `routingWeights` (shape.routesPerToken() per row). An active `prior`
+  // favours the experts `slotTable` holds (MoeRoutePrior), which only a
+  // biased selection takes.
   static void addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatTile routerTile);
+                        MoeShape shape, FloatTile routerTile, MoeRoutePrior prior = {},
+                        const metal::MetalBuffer &slotTable = {});
   // A streamed experts' load (MoeExpertStream::addLoad): the gate, up and
   // down projections of up to `jobs` experts, job j's projection z staged in
   // `staging` as native rows or as the planes its checkpoint stores, plane s

@@ -960,6 +960,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .expertUniformSlots = uniformExpertSlots,
+                                   .expertRoutePrior = config.routePrior,
                                    .readers = readers,
                                    .weights = config.weights};
   };

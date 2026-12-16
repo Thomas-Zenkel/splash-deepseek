@@ -84,6 +84,8 @@ struct NativeArguments final {
   // (RuntimeResourcesConfig::pleMemory, expertMemory).
   StreamedSetting pleMemory;
   StreamedSetting expertMemory;
+  // --route-prior PRIOR --route-protect RANKS (RuntimeResourcesConfig::routePrior).
+  ops::MoeRoutePrior routePrior;
   // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).
   model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // --sparse-kv-memory BYTES|auto: the target of a block-sparse target's hot

@@ -470,9 +470,12 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const uint32_t lanes = group.lanes;
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
+  // A decode step's selection of a streamed block takes its prior for the
+  // experts it holds; a prompt chunk's stays exact.
+  const MoeRoutePrior prior = lanes && weights.stream ? weights.routePrior : MoeRoutePrior{};
   MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().ggufRouterTile);
+                 plan.configuration().ggufRouterTile, prior, weights.slotTable);
   // The expert passes launch the live tiles alone, on grids the grouping
   // writes with the tile count: a one-lane 35B decode step fills a median of
   // 30 of the 65 tiles it could, and the idle ones' threadgroups, returning at
@@ -552,7 +555,8 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores, const metal::MetalBuffer &selected,
-                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatTile routerTile) {
+                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatTile routerTile,
+                    MoeRoutePrior prior, const metal::MetalBuffer &slotTable) {
   // The router's fp32 scores, in the format its checkpoint holds it
   // (BlockMoeWeights), in rows of routerWidth() expert slots, as the select
   // kernel of that width reads, which weights gated shared slices by the
@@ -561,6 +565,17 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerTile);
   const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken};
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
+  if (prior.active()) {
+    // A prior selection (moe_route_select_*_prior) reads the slot table.
+    if (!shape.selectionBias) throw std::invalid_argument("a MoE routing prior needs a biased selection");
+    if (!(prior.prior < 1.0f) || prior.protectedRanks >= shape.expertsPerToken)
+      throw std::invalid_argument("a MoE routing prior is below 1 and protects fewer ranks than the routing takes");
+    requireBytes(slotTable, uint64_t{shape.experts} * sizeof(uint32_t), "MoE prior slot table");
+    graph.add(select + "_prior", {scores, selectionBias, slotTable, selected, routingWeights},
+              MoePriorRouteParams{{route, shape.routedScale}, prior.prior, prior.protectedRanks}, {rows, 1, 1},
+              {width, 1, 1});
+    return;
+  }
   if (shape.selectionBias) {
     graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},
               {rows, 1, 1}, {width, 1, 1});

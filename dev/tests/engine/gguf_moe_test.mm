@@ -1823,6 +1823,129 @@ int nativeRouter(MetalBackend &backend) {
   return failures;
 }
 
+// A biased routing's prior selection (ops::MoeRoutePrior) ranks each expert
+// its slot table holds by its key plus the prior, from rank protectedRanks
+// on, the ranks before by the keys alone, as the fp64 router does, and weighs
+// the experts it selects by their own weights, which the prior leaves alone.
+// A table that holds no expert selects as the exact selection, bit for bit.
+int routePrior(MetalBackend &backend) {
+  if (!kShape.selectionBias) return 0;
+  using splash::ops::MoeRoutePrior;
+  const MoeShape shape = kShape;
+  Model m = makeModel(backend, shape, Q4K, true);
+  constexpr uint32_t kRows = 64;
+  const std::vector<float> input = activations(uint64_t{kRows} * kHidden);
+  const MetalBuffer rows = bfloatBuffer(backend, input, "prior-input");
+  const MetalBuffer scores = zeros(backend, uint64_t{kRows} * shape.routerWidth() * sizeof(float), "prior-scores");
+  const MetalBuffer selected = zeros(backend, uint64_t{kRows} * kRoutes * sizeof(uint32_t), "prior-selected");
+  const MetalBuffer routing = zeros(backend, uint64_t{kRows} * kRoutes * sizeof(float), "prior-routing");
+  // Every third expert held, in slot e / 3; the others absent.
+  std::vector<uint32_t> table(kExperts, MOE_SLOT_ABSENT), none(kExperts, MOE_SLOT_ABSENT);
+  for (uint32_t e = 0; e < kExperts; e += 3) table[e] = e / 3;
+  const auto held = [&](uint32_t expert) { return expert % 3 == 0; };
+  const MetalBuffer heldTable = upload(backend, table.data(), table.size() * sizeof(uint32_t), "prior-table");
+  const MetalBuffer emptyTable = upload(backend, none.data(), none.size() * sizeof(uint32_t), "prior-empty-table");
+  struct Selection {
+    std::vector<uint32_t> routes;
+    std::vector<float> weights;
+    bool operator==(const Selection &) const = default;
+  };
+  const auto run = [&](MoeRoutePrior prior, const MetalBuffer &slots) {
+    CommandGraph graph;
+    MoE::addRoutes(graph, rows, m.weights.router, m.weights.sharedScalarGate, m.weights.selectionBias, scores,
+                   selected, routing, kRows, shape, FloatTile::Simdgroup, prior, slots);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    Selection s{std::vector<uint32_t>(uint64_t{kRows} * kRoutes), std::vector<float>(uint64_t{kRows} * kRoutes)};
+    std::memcpy(s.routes.data(), selected.contents(), s.routes.size() * sizeof(uint32_t));
+    std::memcpy(s.weights.data(), routing.contents(), s.weights.size() * sizeof(float));
+    return s;
+  };
+  int failures = 0;
+  const Selection exact = run({}, {});
+  if (run({0.3f, 0}, emptyTable) != exact) {
+    printf("  route prior: a table that holds no expert selects otherwise than the exact selection FAIL\n");
+    ++failures;
+  }
+  const auto sigmoid = [](double value) { return 1.0 / (1.0 + std::exp(-value)); };
+  const auto sqrtSoftplus = [](double value) {
+    return std::sqrt(std::max(value, 0.0) + std::log1p(std::exp(-std::fabs(value))));
+  };
+  constexpr bool kSqrtSoftplus = kShape.router == splash::ops::MoeRouter::SqrtSoftplusNormalized;
+  const auto biasedWeight = [&](double value) { return kSqrtSoftplus ? sqrtSoftplus(value) : sigmoid(value); };
+  for (const MoeRoutePrior prior : {MoeRoutePrior{0.05f, 0}, MoeRoutePrior{0.3f, 0}, MoeRoutePrior{0.3f, 2}}) {
+    const std::string label = "route prior " + std::to_string(prior.prior).substr(0, 4) + " protecting " +
+                              std::to_string(prior.protectedRanks);
+    const Selection got = run(prior, heldTable);
+    uint32_t moved = 0, heldExact = 0, heldPrior = 0;
+    const int before = failures;
+    for (uint32_t r = 0; r < kRows && failures == before; ++r) {
+      const float *x = input.data() + uint64_t{r} * kHidden;
+      std::array<double, kExperts> score{}, bound{}, key{}, keyBound{};
+      for (uint32_t e = 0; e < kExperts; ++e) {
+        const Dot d = dot(x, m.router.row(e), kHidden);
+        score[e] = d.value;
+        bound[e] = floatBound(d, kHidden);
+        key[e] = biasedWeight(score[e]) + m.bias[e];
+        // A held expert's key past the protected ranks also rounds its sum
+        // with the prior.
+        keyBound[e] = (kSqrtSoftplus ? bound[e] / 2 : bound[e] / 4) + std::ldexp(1.0 + std::fabs(key[e]) + 1.0, -20);
+      }
+      // Each rank's fp64 pick of the experts the GPU left: the highest key,
+      // the prior added to a held expert's from rank protectedRanks on, the
+      // lowest id among ties; the GPU may swap only picks within their bounds.
+      std::array<bool, kExperts> taken{};
+      double denominator = 0, scoreError = 0;
+      for (uint32_t rank = 0; rank < kTopK; ++rank) {
+        const bool favoured = rank >= prior.protectedRanks;
+        const auto effective = [&](uint32_t e) { return key[e] + (favoured && held(e) ? prior.prior : 0.0); };
+        uint32_t want = kExperts;
+        for (uint32_t e = 0; e < kExperts; ++e)
+          if (!taken[e] && (want == kExperts || effective(e) > effective(want))) want = e;
+        const uint32_t pick = got.routes[r * kRoutes + rank];
+        if (pick >= kExperts || taken[pick] ||
+            (pick != want && std::fabs(effective(pick) - effective(want)) > keyBound[pick] + keyBound[want])) {
+          printf("  %s: row %u routes expert %u at rank %u, fp64 ranks %u FAIL\n", label.c_str(), r, pick, rank, want);
+          ++failures;
+          break;
+        }
+        taken[pick] = true;
+        denominator += biasedWeight(score[pick]);
+        scoreError = std::max(scoreError, bound[pick]);
+        heldPrior += held(pick);
+        heldExact += held(exact.routes[r * kRoutes + rank]);
+        moved += pick != exact.routes[r * kRoutes + rank];
+      }
+      if (failures != before) break;
+      // The weights are the selected experts' own, as the exact selection's.
+      for (uint32_t rank = 0; rank < kTopK; ++rank) {
+        const double want = biasedWeight(score[got.routes[r * kRoutes + rank]]) / denominator * kShape.routedScale;
+        if (std::fabs(got.weights[r * kRoutes + rank] - want) > want * (2 * scoreError + std::ldexp(1.0, -18))) {
+          printf("  %s: routing weight of row %u rank %u is %.7f, its experts' own %.7f FAIL\n", label.c_str(), r,
+                 rank, got.weights[r * kRoutes + rank], want);
+          ++failures;
+          break;
+        }
+      }
+      for (uint32_t slice = 0; slice < kSharedSlices; ++slice)
+        if (got.routes[r * kRoutes + kTopK + slice] != kExperts + slice ||
+            got.weights[r * kRoutes + kTopK + slice] != 1.0f) {
+          printf("  %s: shared slice %u of row %u is not routed at weight 1 FAIL\n", label.c_str(), slice, r);
+          ++failures;
+        }
+    }
+    // The fixture's keys spread so that a prior of 0.3 moves some picks to
+    // held experts, which a prior only ever adds.
+    if (failures == before && (heldPrior < heldExact || (prior.prior >= 0.3f && !moved))) {
+      printf("  %s: %u held picks against the exact selection's %u, %u moved FAIL\n", label.c_str(), heldPrior,
+             heldExact, moved);
+      ++failures;
+    }
+    printf("%-20s %s over %u rows: %u of %u picks moved, held picks %u -> %u %s\n", formatNames(m).c_str(),
+           label.c_str(), kRows, moved, kRows * kTopK, heldExact, heldPrior, failures > before ? "FAIL" : "ok");
+  }
+  return failures;
+}
+
 } // namespace
 
 // The kernels read each routed expert from the slot its table names: the
@@ -2385,7 +2508,7 @@ int main(int argc, const char *argv[]) {
                                          floatSegments(backend, 96) + floatOnlyChain(backend)
                                    : 0) +
                            moe(backend) + routingLoads(backend) + (floats ? nativeRouter(backend) : 0) +
-                           permutedSlots(backend) +
+                           routePrior(backend) + permutedSlots(backend) +
                            laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 29 of no lane", 64,
                                          {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}}) +
                            laneRowsRoute(backend, "rows of no lane around lanes of 6/2/3/1/4/5/1/7", 60,

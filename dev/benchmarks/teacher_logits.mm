@@ -4,7 +4,7 @@
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
 //                  [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] [--activations auto|bf16]
 //                  [--weights original|auto] [--expert-memory auto|off|SIZE] [--ple-memory auto|off|SIZE]
-//                  [--captures yes]
+//                  [--route-prior PRIOR] [--route-protect RANKS] [--captures yes]
 //                  [--draft yes] [--captured-rows FILE]
 //
 // TOKENS holds little-endian uint32 token ids, read as they are: no BOS, no
@@ -12,7 +12,8 @@
 // routed experts and a PLE table as splash serve's do
 // (tools/LoadOptions.hpp): auto, the default, as serve's memory plan holds
 // them on this Mac (tools::planStreamedParts), off whole, a SIZE through a
-// store of SIZE. For each window a cold
+// store of SIZE; --route-prior and --route-protect give its decode steps'
+// selections serve's routing prior (tools::takeLoadOption). For each window a cold
 // request prefills ids [0, END - ROWS) and then decodes ROWS positions
 // teacher-forced through the production verify: a thinking budget of no
 // tokens whose end is the true continuation
@@ -277,7 +278,7 @@ int main(int argc, char **argv) {
         std::cerr << "usage: teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS "
                      "[--window END:ROWS...] [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] "
                      "[--activations auto|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
-                     "[--ple-memory auto|off|SIZE] "
+                     "[--ple-memory auto|off|SIZE] [--route-prior PRIOR] [--route-protect RANKS] "
                      "[--captures yes] "
                      "[--draft yes] [--captured-rows FILE]\n";
         return 2;
