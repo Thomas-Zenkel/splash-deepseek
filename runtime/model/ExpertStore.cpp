@@ -24,6 +24,7 @@
 #include <limits>
 #include <mutex>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -177,11 +178,12 @@ struct Geometry final {
   // oQh signs and scales are small, disjoint tensors. Read them once at
   // load and restore into the staging tail instead of tiny reads per miss.
   uint64_t metadataBytes = 0;
-  // The store's sizes (Impl::Size): each layout's own, or, for uniform
-  // slots (ExpertStoreOptions::uniformSlots), one size of the streamed GGUF
-  // layouts together, whose slots each take slotBytes[size]: the most a
-  // slot of any of them takes, each plane at inSlot[layout][z][p] of it.
-  // A size of its own layout has slotBytes 0, its planes in regions.
+  // The store's sizes (Impl::Size): each layout's own, or, for shared slot
+  // sizes (ExpertStoreOptions::slotSizes), groups of the streamed GGUF
+  // layouts, a group of several one size of uniform slots, each slot taking
+  // slotBytes[size]: the most a slot of any of them takes, each plane at
+  // inSlot[layout][z][p] of it. A size of its own layout has slotBytes 0,
+  // its planes in regions.
   std::vector<uint32_t> sizeOf;                 // per layout
   std::vector<std::vector<uint32_t>> sizeLayouts; // per size
   std::vector<uint64_t> slotBytes;              // per size
@@ -199,70 +201,91 @@ struct Geometry final {
   }
 };
 
-// The planes of a uniform slot of the layouts of a size: each plane of a
-// layout at its place, aligned to kWeightFileAlignment, and the slot's bytes,
-// the most any of them takes, aligned the same.
-uint64_t uniformSlots(Geometry &g, uint32_t size) {
-  uint64_t slot = 0;
-  for (const uint32_t layout : g.sizeLayouts[size]) {
-    uint64_t at = 0;
-    for (size_t z = 0; z < 3; ++z)
-      for (size_t p = 0; p < 3; ++p) {
-        g.inSlot[layout][z][p] = at;
-        at += alignWeightOffset(g.layouts[layout][z].planes[p]);
-      }
-    slot = std::max(slot, at);
-  }
-  return alignWeightOffset(slot);
+// A layout's planes in a uniform slot, each at its place, aligned to
+// kWeightFileAlignment, and the bytes they take, aligned the same.
+uint64_t uniformSlot(Geometry &g, uint32_t layout) {
+  uint64_t at = 0;
+  for (size_t z = 0; z < 3; ++z)
+    for (size_t p = 0; p < 3; ++p) {
+      g.inSlot[layout][z][p] = at;
+      at += alignWeightOffset(g.layouts[layout][z].planes[p]);
+    }
+  return alignWeightOffset(at);
 }
 
-Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape, bool uniform = false) {
-  if (!shape.valid() || streamed.blocks.empty()) throw std::invalid_argument("invalid expert store");
-  Geometry g;
-  for (const gguf::StreamedExperts &experts : streamed.blocks) {
-    const ExpertLayout layout = expertLayout(experts, shape);
-    if (layout.front().trellisCode) {
-      g.sourcePlanes = 3;
-      for (const auto &p : layout) g.metadataBytes += shape.experts * (p.planes[1] + p.planes[2]);
-    }
-    const auto found = std::ranges::find(g.layouts, layout);
-    const uint32_t index = static_cast<uint32_t>(found - g.layouts.begin());
-    if (found == g.layouts.end()) {
-      g.layouts.push_back(layout);
-      g.blocks.push_back(0);
-    }
-    ++g.blocks[index];
-    g.layoutOf.push_back(index);
-  }
-  const bool streaming = std::ranges::any_of(g.blocks, [](uint32_t blocks) { return blocks > 1; });
-  for (uint32_t layout = 0; layout < g.layouts.size(); ++layout)
-    for (size_t z = 0; z < 3; ++z) {
-      if (g.streams(layout) || !streaming)
-        g.placeBytes[z] = std::max(g.placeBytes[z], g.layouts[layout][z].placeBytes());
-      if (g.layouts[layout][z].stored[0]) g.sourcePlanes = 3;
-    }
-  // Uniform slots hold the streamed GGUF layouts in one size, where there
-  // are several; every other layout is a size of its own.
-  std::vector<uint32_t> together;
-  for (uint32_t layout = 0; layout < g.layouts.size(); ++layout)
-    if (uniform && g.streams(layout) && !g.layouts[layout].front().trellisCode) together.push_back(layout);
-  if (together.size() < 2) together.clear();
-  g.sizeOf.assign(g.layouts.size(), 0);
-  g.inSlot.assign(g.layouts.size(), {});
+// The streamed GGUF layouts in at most `count` groups, each of consecutive
+// uniform slot bytes (uniformSlot), layouts of equal bytes in one: those of
+// the fewest bytes at the same slots per block, the least sum over the
+// groups of their blocks times their largest slot. Ties take the fewer
+// groups, then the earlier split. None for fewer than two such layouts.
+std::vector<std::vector<uint32_t>> slotGroups(Geometry &g, uint32_t count) {
+  struct Class final {
+    uint64_t bytes = 0, blocks = 0;
+    std::vector<uint32_t> layouts;
+  };
+  std::vector<Class> classes;
+  uint32_t candidates = 0;
   for (uint32_t layout = 0; layout < g.layouts.size(); ++layout) {
-    if (!together.empty() && layout == together.front()) {
-      for (const uint32_t member : together) g.sizeOf[member] = static_cast<uint32_t>(g.sizeLayouts.size());
-      g.sizeLayouts.push_back(together);
-      g.slotBytes.push_back(0);
-      g.slotBytes.back() = uniformSlots(g, static_cast<uint32_t>(g.sizeLayouts.size() - 1));
-      continue;
-    }
-    if (std::ranges::find(together, layout) != together.end()) continue;
-    g.sizeOf[layout] = static_cast<uint32_t>(g.sizeLayouts.size());
-    g.sizeLayouts.push_back({layout});
-    g.slotBytes.push_back(0);
+    if (!g.streams(layout) || g.layouts[layout].front().trellisCode) continue;
+    ++candidates;
+    const uint64_t bytes = uniformSlot(g, layout);
+    auto found = std::ranges::find(classes, bytes, &Class::bytes);
+    if (found == classes.end()) found = classes.insert(classes.end(), Class{.bytes = bytes});
+    found->blocks += g.blocks[layout];
+    found->layouts.push_back(layout);
   }
-  return g;
+  if (candidates < 2 || !count) return {};
+  std::ranges::sort(classes, {}, &Class::bytes);
+  // cost[n][j]: the fewest bytes of classes [0, j] in n + 1 groups, the last
+  // of them classes [from[n][j], j].
+  const size_t k = classes.size(), groups = std::min<size_t>(count, k);
+  std::vector<uint64_t> before(k + 1, 0); // the blocks of classes [0, j)
+  for (size_t j = 0; j < k; ++j) before[j + 1] = before[j] + classes[j].blocks;
+  constexpr uint64_t kNone = std::numeric_limits<uint64_t>::max();
+  std::vector<std::vector<uint64_t>> cost(groups, std::vector<uint64_t>(k, kNone));
+  std::vector<std::vector<size_t>> from(groups, std::vector<size_t>(k, 0));
+  for (size_t n = 0; n < groups; ++n)
+    for (size_t j = n; j < k; ++j)
+      for (size_t i = n; i <= (n ? j : 0); ++i) {
+        const uint64_t total = (n ? cost[n - 1][i - 1] : 0) + (before[j + 1] - before[i]) * classes[j].bytes;
+        if (total < cost[n][j]) {
+          cost[n][j] = total;
+          from[n][j] = i;
+        }
+      }
+  size_t last = 0;
+  for (size_t n = 1; n < groups; ++n)
+    if (cost[n][k - 1] < cost[last][k - 1]) last = n;
+  std::vector<std::vector<uint32_t>> result(last + 1);
+  for (size_t n = last + 1, end = k; n-- > 0; end = from[n][end - 1]) {
+    for (size_t c = from[n][end - 1]; c < end; ++c)
+      result[n].insert(result[n].end(), classes[c].layouts.begin(), classes[c].layouts.end());
+    std::ranges::sort(result[n]);
+  }
+  return result;
+}
+
+// The sizes of `groups` of layouts: a group of several one size of uniform
+// slots, the largest slot of its layouts, at its first layout's place;
+// every other layout a size of its own.
+void setSizes(Geometry &g, const std::vector<std::vector<uint32_t>> &groups) {
+  g.sizeOf.assign(g.layouts.size(), 0);
+  g.sizeLayouts.clear();
+  g.slotBytes.clear();
+  for (uint32_t layout = 0; layout < g.layouts.size(); ++layout) {
+    const auto group = std::ranges::find_if(groups, [&](const auto &members) {
+      return members.size() > 1 && std::ranges::find(members, layout) != members.end();
+    });
+    if (group != groups.end() && group->front() != layout) continue;
+    const std::vector<uint32_t> members = group != groups.end() ? *group : std::vector<uint32_t>{layout};
+    uint64_t slot = 0;
+    for (const uint32_t member : members) {
+      g.sizeOf[member] = static_cast<uint32_t>(g.sizeLayouts.size());
+      if (members.size() > 1) slot = std::max(slot, uniformSlot(g, member));
+    }
+    g.sizeLayouts.push_back(members);
+    g.slotBytes.push_back(slot);
+  }
 }
 
 // The planes of a slot of size `size`: its layout's, each in a region of
@@ -305,6 +328,71 @@ uint64_t minimumBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape)
   uint64_t bytes = fixedBytesOf(g, blocks, shape);
   for (uint32_t size = 0; size < g.sizeLayouts.size(); ++size) bytes += sizeArenaBytes(g, size, shape.experts);
   return bytes;
+}
+
+// The slots of size `size` at a share of its experts: every streamed size
+// holds the same share of its experts, but at least a block's (a prefill
+// chunk may route them all) and at most all of them; a size of one block
+// all of its. And the bytes of every size's slots at that share.
+uint64_t slotsAt(const Geometry &g, uint32_t size, double share, uint32_t experts) noexcept {
+  const uint64_t all = uint64_t{g.sizeBlocks(size)} * experts;
+  if (!g.sizeStreams(size)) return all;
+  return std::clamp<uint64_t>(static_cast<uint64_t>(share * double(all)), experts, all);
+}
+uint64_t bytesAt(const Geometry &g, double share, uint32_t experts) noexcept {
+  uint64_t bytes = 0;
+  for (uint32_t size = 0; size < g.sizeLayouts.size(); ++size)
+    bytes += sizeArenaBytes(g, size, slotsAt(g, size, share, experts));
+  return bytes;
+}
+
+// The geometry of a store of `memoryBytes`: a size per layout, or, with
+// `slotSizes`, the streamed GGUF layouts in at most that many shared sizes
+// (slotGroups). Several sizes need the memory that holds every streamed
+// size its blocks' share of slots and at least a block's experts (the
+// share of the size of fewest blocks): with less, a size's block of
+// experts takes more than its share and leaves another's blocks fewer
+// slots than fewer sizes give them, so the store takes fewer sizes, down
+// to one. On DeepSeek-V4.1-Flash-1214's IQ1_M GGUF two sizes need 8,958 MiB.
+Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape, uint32_t slotSizes = 0,
+                    uint64_t memoryBytes = 0) {
+  if (!shape.valid() || streamed.blocks.empty()) throw std::invalid_argument("invalid expert store");
+  Geometry g;
+  for (const gguf::StreamedExperts &experts : streamed.blocks) {
+    const ExpertLayout layout = expertLayout(experts, shape);
+    if (layout.front().trellisCode) {
+      g.sourcePlanes = 3;
+      for (const auto &p : layout) g.metadataBytes += shape.experts * (p.planes[1] + p.planes[2]);
+    }
+    const auto found = std::ranges::find(g.layouts, layout);
+    const uint32_t index = static_cast<uint32_t>(found - g.layouts.begin());
+    if (found == g.layouts.end()) {
+      g.layouts.push_back(layout);
+      g.blocks.push_back(0);
+    }
+    ++g.blocks[index];
+    g.layoutOf.push_back(index);
+  }
+  const bool streaming = std::ranges::any_of(g.blocks, [](uint32_t blocks) { return blocks > 1; });
+  for (uint32_t layout = 0; layout < g.layouts.size(); ++layout)
+    for (size_t z = 0; z < 3; ++z) {
+      if (g.streams(layout) || !streaming)
+        g.placeBytes[z] = std::max(g.placeBytes[z], g.layouts[layout][z].placeBytes());
+      if (g.layouts[layout][z].stored[0]) g.sourcePlanes = 3;
+    }
+  g.inSlot.assign(g.layouts.size(), {});
+  const uint64_t fixed = fixedBytesOf(g, static_cast<uint32_t>(streamed.blocks.size()), shape);
+  for (uint32_t count = slotSizes;; --count) {
+    const std::vector<std::vector<uint32_t>> groups = slotGroups(g, count);
+    setSizes(g, groups);
+    uint64_t fewest = UINT32_MAX;
+    for (const std::vector<uint32_t> &group : groups) {
+      uint64_t blocks = 0;
+      for (const uint32_t layout : group) blocks += g.blocks[layout];
+      fewest = std::min(fewest, blocks);
+    }
+    if (groups.size() < 2 || memoryBytes >= fixed + bytesAt(g, 1.0 / double(fewest), shape.experts)) return g;
+  }
 }
 
 } // namespace
@@ -1312,7 +1400,8 @@ void ExpertStore::Impl::readBlockAhead(uint32_t index, LoadUse use) {
 
 ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, ops::MoeShape shape,
                          ExpertStoreOptions options)
-    : impl_(std::make_shared<Impl>(backend, shape, geometryOf(streamed, shape, options.uniformSlots), std::move(options.readers))) {
+    : impl_(std::make_shared<Impl>(backend, shape, geometryOf(streamed, shape, options.slotSizes, options.memoryBytes),
+                                   std::move(options.readers))) {
   Impl &impl = *impl_;
   const Geometry &geometry = impl.geometry;
   if (!options.memoryBytes || !impl.readers) throw std::invalid_argument("invalid expert store");
@@ -1361,31 +1450,17 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     entry.view = static_cast<uint32_t>(
         std::ranges::find(views, layout, &Impl::View::layoutIndex) - views.begin());
   }
-  // Every streamed size holds the same share of its experts, but at least a
-  // block's (a prefill chunk may route them all) and at most all of them; a
-  // size of one block all of its: the largest share the chunks hold at the
-  // cap, and as its floor the largest share the floor's bytes hold (or the
-  // floor share of its slots). The minimum above holds a block's experts of
-  // each size.
-  const auto slotsAt = [&](uint32_t size, double share) {
-    const uint64_t all = uint64_t{impl.sizes[size].blocks} * shape.experts;
-    if (!impl.sizes[size].streams) return all;
-    return std::clamp<uint64_t>(static_cast<uint64_t>(share * double(all)), shape.experts, all);
-  };
-  const auto bytesAt = [&](double share) {
-    uint64_t bytes = 0;
-    for (uint32_t size = 0; size < impl.sizes.size(); ++size)
-      bytes += sizeArenaBytes(geometry, size, slotsAt(size, share));
-    return bytes;
-  };
-  // The largest share whose slots the memory beside the fixed bytes holds.
+  // Every streamed size holds the same share of its experts (slotsAt): the
+  // largest share the chunks hold at the cap, and as its floor the largest
+  // share the floor's bytes hold (or the floor share of its slots). The
+  // minimum above holds a block's experts of each size.
   const auto shareOf = [&](uint64_t memoryBytes) {
     const uint64_t budget = memoryBytes > fixed ? memoryBytes - fixed : 0;
     double low = 0.0, high = 1.0;
-    if (bytesAt(high) <= budget) low = high;
+    if (bytesAt(geometry, high, shape.experts) <= budget) low = high;
     for (int step = 0; step < 64 && low < high; ++step) {
       const double middle = (low + high) / 2;
-      (bytesAt(middle) <= budget ? low : high) = middle;
+      (bytesAt(geometry, middle, shape.experts) <= budget ? low : high) = middle;
     }
     return low;
   };
@@ -1393,8 +1468,9 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   const double floorShare = options.floorBytes ? shareOf(options.floorBytes) : 0.0;
   for (uint32_t index = 0; index < impl.sizes.size(); ++index) {
     Impl::Size &size = impl.sizes[index];
-    size.slots = static_cast<uint32_t>(slotsAt(index, capShare));
-    const uint32_t floorSlots = options.floorBytes ? static_cast<uint32_t>(slotsAt(index, floorShare)) : 0;
+    size.slots = static_cast<uint32_t>(slotsAt(geometry, index, capShare, shape.experts));
+    const uint32_t floorSlots =
+        options.floorBytes ? static_cast<uint32_t>(slotsAt(geometry, index, floorShare, shape.experts)) : 0;
     for (Impl::View &view : size.views) {
       for (size_t z = 0; z < 3; ++z) {
         const ProjectionLayout &projection = view.layout[z];
@@ -1478,11 +1554,20 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     size.recycling = SlotRecycler(chunks.first(chunks.floorChunks));
     size.ownerBlock.assign(size.slots, kNoSlot);
     size.ownerExpert.assign(size.slots, kNoSlot);
-    if (size.slotBytes)
-      logLine("Routed experts of ", size.views.size(), " layouts share uniform slots of ", std::fixed,
-              std::setprecision(2), double(size.slotBytes) / double(1 << 20), " MiB: the smallest store holds a block's "
-              "experts instead of one of each layout's (a size each takes more than the memory plan leaves).");
   }
+  // The shared sizes, as "4 layouts of 24 blocks in slots of 6.86 MiB".
+  std::string shared;
+  for (const Impl::Size &size : impl.sizes)
+    if (size.slotBytes) {
+      std::ostringstream text;
+      text << (shared.empty() ? "" : ", ") << size.views.size() << " layouts of " << size.blocks
+           << " blocks in slots of " << std::fixed << std::setprecision(2)
+           << double(size.slotBytes) / double(1 << 20) << " MiB";
+      shared += text.str();
+    }
+  if (!shared.empty())
+    logLine("Routed experts share uniform slots, ", shared, ": the store holds at least a block's experts of each "
+            "such size rather than of each layout, as a size per layout takes more than the memory plan leaves.");
   impl.places = stagingOf(geometry, shape);
   impl.taken.assign(impl.places.count, 0);
   impl.staging = backend.allocateBuffer(impl.places.bytes() + geometry.metadataBytes,
@@ -1769,8 +1854,8 @@ uint64_t ExpertStore::fixedBytes(const StreamedBlocks &blocks, ops::MoeShape sha
   return fixedBytesOf(geometryOf(blocks, shape), static_cast<uint32_t>(blocks.blocks.size()), shape);
 }
 
-uint64_t ExpertStore::minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape, bool uniformSlots) {
-  return minimumBytesOf(geometryOf(blocks, shape, uniformSlots), static_cast<uint32_t>(blocks.blocks.size()), shape);
+uint64_t ExpertStore::minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape, uint32_t slotSizes) {
+  return minimumBytesOf(geometryOf(blocks, shape, slotSizes), static_cast<uint32_t>(blocks.blocks.size()), shape);
 }
 
 metal::MetalBuffer residentExpertSlots(metal::MetalBackend &backend, uint32_t experts) {

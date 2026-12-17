@@ -369,7 +369,7 @@ std::string_view streamedOnlyIn(const StreamedMemoryPlan &plan, const StreamedMe
 // which matters only above its smallest size (`expertMinimumBytes`), where
 // every slot is its floor at any share; a model without one keeps any.
 bool keepsFloor(const model::ModelLoadOptions &loaded, double share, const model::StreamableWeights &streamable) {
-  return loaded.expertFloorBytes || loaded.expertMemoryBytes <= streamable.expertMinimumFor(loaded.expertUniformSlots) ||
+  return loaded.expertFloorBytes || loaded.expertMemoryBytes <= streamable.expertMinimumFor(loaded.expertSlotSizes) ||
          loaded.expertFloorShare == share;
 }
 
@@ -857,8 +857,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // The pages of a prefill group's rows (model::kPrefillGroupChunks chunks).
   constexpr uint32_t groupPages =
       model::kPrefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
-  // Whether the routed experts take uniform slots (storesPlan).
-  bool uniformExpertSlots = false;
+  // The slot sizes the routed experts' layouts share, 0 for a size each (storesPlan).
+  uint32_t expertSlotSizes = 0;
   // The plan with the parts set as `experts` and `table`, `stagingBytes` set
   // aside for the disk tier's state staging and `aneFfnBytes` for the
   // prefill FFN's Neural Engine split.
@@ -875,7 +875,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .windowTokens = config.model.capabilities.maximumContextTokens,
          .requestedContextTokens = requestedContextTokens,
          .relaunchContextTokens = config.relaunchContext,
-         .experts = {streamable.expertBytes, streamable.expertMinimumFor(uniformExpertSlots), experts},
+         .experts = {streamable.expertBytes, streamable.expertMinimumFor(expertSlotSizes), experts},
          .table = {streamable.tableBytes, streamable.tableMinimumBytes, table, streamable.tableStreamsOnly},
          .tableShareBytes = streamable.tableShareBytes,
          .hotCacheBytes = config.sparseKvMemory,
@@ -899,11 +899,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // the weights nothing, as it costs the context nothing (below).
   const auto storesPlan = [&] {
     StreamedMemoryResult planned = sizingPlan(stateStagingBytes);
-    // Uniform slots (model::ExpertStoreOptions::uniformSlots) where a size per layout does not fit and they do.
-    if (!planned.plan && streamable.expertUniformMinimumBytes < streamable.expertMinimumBytes) {
-      uniformExpertSlots = true;
-      if (StreamedMemoryResult uniform = sizingPlan(stateStagingBytes); (uniformExpertSlots = uniform.plan.has_value()))
-        planned = std::move(uniform);
+    // Shared slot sizes (model::ExpertStoreOptions::slotSizes) where a size per layout does not fit and they do.
+    if (!planned.plan && streamable.expertSharedMinimumBytes < streamable.expertMinimumBytes) {
+      expertSlotSizes = model::kExpertSharedSlotSizes;
+      if (StreamedMemoryResult shared = sizingPlan(stateStagingBytes); shared.plan) planned = std::move(shared);
+      else expertSlotSizes = 0;
     }
     if (!stateStagingBytes || !automaticDisk || (planned.plan && planned.plan->spill.enabled))
       return planned;
@@ -959,7 +959,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertMemoryBytes = plan.expertBytes,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
-                                   .expertUniformSlots = uniformExpertSlots,
+                                   .expertSlotSizes = expertSlotSizes,
                                    .expertRoutePrior = config.routePrior,
                                    .readers = readers,
                                    .weights = config.weights};

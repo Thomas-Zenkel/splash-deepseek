@@ -57,9 +57,9 @@ struct ModelLoadOptions final {
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
-  // Whether the store's streamed layouts share uniform slots
-  // (ExpertStoreOptions::uniformSlots).
-  bool expertUniformSlots = false;
+  // The sizes the store's streamed layouts share
+  // (ExpertStoreOptions::slotSizes).
+  uint32_t expertSlotSizes = 0;
   // The expert store's routing prior (ExpertStoreOptions::routePrior).
   ops::MoeRoutePrior expertRoutePrior;
   std::shared_ptr<SsdReaders> readers;

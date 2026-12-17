@@ -153,12 +153,15 @@ struct ExpertStoreOptions final {
   // size needs larger ones to fit the expert kernels' table
   // (streamedExpertChunkLayout).
   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
-  // Whether the streamed GGUF layouts share one size of uniform slots, each
-  // as large as the largest of their experts, instead of a size each: its
-  // smallest store holds one block's experts instead of one of each layout
-  // (minimumBytes), which the memory plan takes where the sizes' would not
-  // fit, at the cost of the bytes the smaller experts leave of their slots.
-  bool uniformSlots = false;
+  // The sizes the streamed GGUF layouts share instead of a size each: zero
+  // for a size each, otherwise at most that many, each of uniform slots as
+  // large as the largest of its experts (a size of one layout keeps its
+  // own). The memory plan takes them where the sizes' smallest store would
+  // not fit: one shared size's holds one block's experts instead of one of
+  // each layout (minimumBytes), at the cost of the bytes the smaller
+  // experts leave of their slots, which more sizes save where memoryBytes
+  // holds each its share (ExpertStore.cpp's geometryOf).
+  uint32_t slotSizes = 0;
   // The prior a decode step's selection gives the experts a streamed block
   // holds (--route-prior, --route-protect; ops::MoeRoutePrior), and its
   // prediction of the next block's routes too: none by default, which
@@ -240,10 +243,10 @@ public:
   // The smallest store of these blocks (ExpertStoreOptions::memoryBytes and
   // floorBytes), which the constructor refuses a byte less than: its fixed
   // bytes, a block's experts of each streamed size and every expert of a
-  // size of one block; with uniformSlots, of the size of uniform slots
-  // (ExpertStoreOptions::uniformSlots).
+  // size of one block; with slotSizes, of one shared size, which the store
+  // takes below the memory more sizes need (ExpertStoreOptions::slotSizes).
   [[nodiscard]] static uint64_t minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape,
-                                             bool uniformSlots = false);
+                                             uint32_t slotSizes = 0);
 
 private:
   struct Impl;

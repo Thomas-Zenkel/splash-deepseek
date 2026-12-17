@@ -109,7 +109,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
                                    .readers = options.readers,
-                                   .uniformSlots = options.expertUniformSlots,
+                                   .slotSizes = options.expertSlotSizes,
                                    .routePrior = options.expertRoutePrior};
   TargetWeights target = std::visit(
       [&](const auto &layout) -> TargetWeights {

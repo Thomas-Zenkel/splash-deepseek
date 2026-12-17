@@ -14,6 +14,13 @@
 
 namespace splash::model {
 
+// The sizes a store's streamed GGUF layouts share where a size each does not
+// fit (ExpertStoreOptions::slotSizes): two, which the store takes where its
+// memory holds each its share, else one. On DeepSeek-V4.1-Flash-1214's IQ1_M
+// GGUF, of seven layouts, two hold 11% more slots than one in the same bytes,
+// and three 2% more than two.
+inline constexpr uint32_t kExpertSharedSlotSizes = 2;
+
 struct StreamableWeights final {
   // The images the model loads while every part below streams: the
   // target's without its routed experts or table, the draft's and the
@@ -25,13 +32,14 @@ struct StreamableWeights final {
   // (ExpertStore::minimumBytes); zero for a dense FFN.
   uint64_t expertBytes = 0;
   uint64_t expertMinimumBytes = 0;
-  // The smallest store of uniform slots (ExpertStoreOptions::uniformSlots),
-  // which the plan takes where expertMinimumBytes does not fit: less where
-  // the streamed experts have several layouts.
-  uint64_t expertUniformMinimumBytes = 0;
-  // The smallest store of a size per layout, or of uniform slots.
-  [[nodiscard]] uint64_t expertMinimumFor(bool uniformSlots) const noexcept {
-    return uniformSlots ? expertUniformMinimumBytes : expertMinimumBytes;
+  // The smallest store of shared slot sizes (kExpertSharedSlotSizes), which
+  // the plan takes where expertMinimumBytes does not fit: less where the
+  // streamed experts have several layouts.
+  uint64_t expertSharedMinimumBytes = 0;
+  // The smallest store of a size per layout (slotSizes 0), or of shared
+  // sizes (ExpertStoreOptions::slotSizes).
+  [[nodiscard]] uint64_t expertMinimumFor(uint32_t slotSizes) const noexcept {
+    return slotSizes ? expertSharedMinimumBytes : expertMinimumBytes;
   }
   // The table a GGUF target holds (Qwen3.8-Flash-Next's PLE n-gram table):
   // what its image takes where it loads, the smallest row cache that

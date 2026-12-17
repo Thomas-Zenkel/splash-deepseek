@@ -144,8 +144,11 @@ DSpark, whose 8 GB the experts then lack: about 4% faster there, more with
 memory to spare ([drafts](docs/models.md#drafts)). With `--route-prior 0.1`,
 measured ABBA over 3 prompts × 5 runs of 256 tokens, DSpark decoded at 9.4
 tok/s against 8.8 without (+7%, 11% less GPU time a token). With DSpark on a 48 GB Mac
-the experts' seven sizes share uniform slots, so the smallest store holds one
-block's experts; `--expert-memory` fixes the store's size for comparisons.
+the experts' seven sizes share uniform slots of two sizes, 6.9 and 8.3 MiB,
+which hold 11% more experts than one size in the same memory and decoded at 9.9
+tok/s against 9.0 (ABBA as above, both with DSpark, `--route-prior 0.1` and a 16 GiB
+store). The smallest store, of one size, holds one block's experts; `--expert-memory`
+fixes the store's size for comparisons.
 Larger builds (IQ2_XXS, IQ2_XS) load too and read more from the SSD per token.
 
 Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
