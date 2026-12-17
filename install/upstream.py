@@ -1965,7 +1965,9 @@ def _resolve_draft(family, selection, installed, target):
     a draft the family named before where the cache lacks its own
     (family_draft), and a --draft-revision commit may be one of such a
     draft's (_draft_names). --draft-model none, and a family no draft is
-    released for without --draft-model, install none (NO_DRAFT)."""
+    released for without --draft-model, install none (NO_DRAFT). A family
+    whose drafts fit their release takes target's (families.release_draft)."""
+    family = families.release_draft(family, target.name)
     name = selection.draft_model or family.draft_repo
     if name is None or name == models.NO_DRAFT:
         return NO_DRAFT

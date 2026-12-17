@@ -31,12 +31,13 @@ cd splash-deepseek
 ```
 
 ```bash
-./splash serve --model AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_M --draft-model unsloth/DeepSeek-V4.1-Flash-1214-GGUF --route-prior 0.1
+./splash serve --model AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_M --route-prior 0.1
 ```
 
 The first start builds the engine and downloads the model (231.5 GB) and the
-DSpark drafter (8 GB). Without `--draft-model` it decodes without a drafter,
-with more memory for experts and a few percent slower on a 48 GB Mac.
+DSpark drafter (8 GB), which a 1214 or 1017 target drafts with unless
+`--draft-model` names another or `none`. Without it the experts get more
+memory, but on a 48 GB Mac decoding is about 7% slower.
 
 `--route-prior 0.1` lets near-ties in the router take an expert already in
 memory instead of reading one from the SSD. On a 48 GB M4 Pro it decoded
@@ -128,18 +129,21 @@ Splash automatically selects a matching DFlash2 draft for each model below.
 This fork also serves DeepSeek-V4.1-Flash: the 1214 release as above, and the
 1017 release as `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF:IQ1_M`. It
 reads llama.cpp's layout of the model's GGUFs (b11870 and newer). The model
-has no DFlash2 draft, so it decodes without one unless `--draft-model` names
-its own block drafter, DSpark, from the same release:
-`unsloth/DeepSeek-V4.1-Flash-1214-GGUF` for 1214 and
-`unsloth/DeepSeek-V4.1-Flash-1017-GGUF` for 1017 (or a local `dspark-*.gguf`).
-The 1017 drafter does not fit 1214.
+has no DFlash2 draft; it drafts with its own block drafter, DSpark, from the
+release its repository's name holds: `unsloth/DeepSeek-V4.1-Flash-1214-GGUF`
+for 1214 and `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` for 1017. `--draft-model`
+names another (or a local `dspark-*.gguf`), and `none` decodes without one, as
+a target whose name holds neither release does. The 1017 drafter does not fit
+1214.
 
 The IQ1_M builds (about 121 GB of weights) stream their routed experts from
 the SSD, and their Engram tables (110.6 GB, one part of the split GGUF) always
 stream. A 48 GB Mac (M4 Pro) serves the 1214 build at about 8 tokens per
 second without a drafter (7.8–8.3 tok/s over 400-token answers) and 8.4 with
 DSpark, whose 8 GB the experts then lack: about 4% faster there, more with
-memory to spare ([drafts](docs/models.md#drafts)). With DSpark on a 48 GB Mac
+memory to spare ([drafts](docs/models.md#drafts)). With `--route-prior 0.1`,
+measured ABBA over 3 prompts × 5 runs of 256 tokens, DSpark decoded at 9.4
+tok/s against 8.8 without (+7%, 11% less GPU time a token). With DSpark on a 48 GB Mac
 the experts' seven sizes share uniform slots, so the smallest store holds one
 block's experts; `--expert-memory` fixes the store's size for comparisons.
 Larger builds (IQ2_XXS, IQ2_XS) load too and read more from the SSD per token.

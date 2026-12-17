@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 if __name__ == "__main__" and not __package__:
@@ -139,6 +139,12 @@ class ModelFamily:
     # of a repository or a local file (DeepSeek-V4.1-Flash's own drafter),
     # rather than DFlash2 checkpoints.
     dspark: bool = False
+    # The drafts of the family's releases, (marker, repository), for a
+    # family whose drafts fit only their own release (DeepSeek-V4.1-Flash's
+    # DSpark drafters): a target whose repository's name holds a marker,
+    # case ignored, drafts with that repository's draft unless
+    # --draft-model names another or none (release_draft).
+    release_drafts: tuple[tuple[str, str], ...] = ()
     # How its tower takes images (server/images.py), and the weight types of
     # the GGUF vision projectors (mmproj) an installation loads for it, in
     # the order it prefers them when a repository holds several
@@ -202,9 +208,10 @@ FAMILIES = (
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
-    # Splash serves its text alone, and an installation decodes without its
-    # DSpark drafter unless --draft-model names one (its 8 GB of weights
-    # beside the target's).
+    # Splash serves its text alone. A target of the 1214 or 1017 release
+    # drafts with that release's DSpark drafter (8 GB beside the target's
+    # weights) unless --draft-model names another or none; one whose
+    # repository names neither, or a local file, decodes without one.
     ModelFamily(
         "DeepSeek-V4.1-Flash",
         None,
@@ -212,6 +219,10 @@ FAMILIES = (
         DEEPSEEK_SAMPLING,
         vision=False,
         dspark=True,
+        release_drafts=(
+            ("Flash-1214", "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"),
+            ("Flash-1017", "unsloth/DeepSeek-V4.1-Flash-1017-GGUF"),
+        ),
     ),
     # Its vision tower is its release's and its MLX conversions' own, and an
     # inkling2v projector beside its GGUFs: Unsloth publishes it in BF16, F16
@@ -231,6 +242,15 @@ FAMILIES = (
 def named(name):
     """The family called name, or None."""
     return next((family for family in FAMILIES if family.name == name), None)
+
+
+def release_draft(family, target):
+    """family, whose draft_repo is the draft of the release of target, a
+    repository's name, where family.release_drafts names one for it."""
+    for marker, repo in family.release_drafts:
+        if marker.lower() in target.lower():
+            return replace(family, draft_repo=repo)
+    return family
 
 
 # The fact a model's family must have for an option of the launcher's own,

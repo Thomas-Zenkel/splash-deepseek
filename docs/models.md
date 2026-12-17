@@ -1282,8 +1282,12 @@ Qwen3.6-35B-A3B UD-Q4_K_M. Flint's vocabulary mixes its scripts through all
 its tokens (its first 98,304 hold 98.1% of English text's tokens and 88.5% of
 Russian text's), so its drafts propose from all of them.
 
-DeepSeek-V4.1-Flash decodes with its own block drafter, DSpark, when
-`--draft-model` names it: the one `dspark*.gguf` at the root of a repository
+DeepSeek-V4.1-Flash decodes with its own block drafter, DSpark: that of the
+release its repository's name holds unless `--draft-model` names another or
+`none` (`families.release_draft`; unsloth's 1214 and 1017 repositories, as
+the drafters fit only their own release), and none for a target whose name
+holds neither or a local target. A draft is the one `dspark*.gguf` at the
+root of a repository
 (unsloth's `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` holds
 `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf`, 8.0 GB), or a local GGUF of any
 name, installed as `draft/<name>.gguf` (`upstream.dspark_files`); without it

@@ -882,7 +882,7 @@ def parse_args(argv=None):
         "--draft-model",
         type=model_artifacts.parse_draft_model,
         metavar="DRAFT",
-        help="override the family's default DFlash2 draft with a repository or local "
+        help="override the family's default draft with a repository or local "
         "directory containing BF16 draft weights (a local directory with "
         "--model-dir), DeepSeek-V4.1-Flash's DSpark GGUF, or none to decode "
         "without a draft",

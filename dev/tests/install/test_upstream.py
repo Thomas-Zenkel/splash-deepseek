@@ -4141,6 +4141,76 @@ class DSparkDraftTest(unittest.TestCase):
             upstream.draft_files(repo, self.target), {"draft/my-draft.gguf": path}
         )
 
+    def test_a_release_drafts_with_its_own_drafter(self):
+        family = self.target.family
+        for target, draft in (
+            (
+                "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+                "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+            ),
+            (
+                "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+                "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+            ),
+            (
+                "someone/deepseek-v4.1-flash-1214-gguf",
+                "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+            ),
+            ("someone/DeepSeek-V4.1-Flash-GGUF", None),
+        ):
+            with self.subTest(target=target):
+                self.assertEqual(
+                    families.release_draft(family, target).draft_repo, draft
+                )
+        qwen = families.named("Qwen4-35B-A3B")
+        self.assertIs(
+            families.release_draft(qwen, "AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF"),
+            qwen,
+        )
+
+    def test_a_start_without_draft_model_resolves_its_releases_drafter(self):
+        """Without --draft-model a 1214 target asks for the 1214 drafter; with
+        --draft-model none, and for a target of no known release, it decodes
+        without one, as before."""
+        asked = []
+
+        def resolve(name, *args, **kwargs):
+            asked.append(name)
+            return hub.Repository(name, "a" * 40, frozenset())
+
+        def target(name):
+            return types.SimpleNamespace(
+                name=name, listed=True, unreachable_reason=None, unreachable_kind=None
+            )
+
+        def selection(draft_model=None):
+            return types.SimpleNamespace(
+                draft_model=draft_model, draft_revision=None, revision=None, link=None
+            )
+
+        family = self.target.family
+        with mock.patch.object(hub.Repository, "resolve", side_effect=resolve):
+            draft = upstream._resolve_draft(
+                family,
+                selection(),
+                None,
+                target("AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"),
+            )
+            self.assertEqual(draft.name, "unsloth/DeepSeek-V4.1-Flash-1214-GGUF")
+            self.assertEqual(asked, ["unsloth/DeepSeek-V4.1-Flash-1214-GGUF"])
+            for chosen, name in (
+                (models.NO_DRAFT, "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"),
+                (None, "someone/DeepSeek-V4.1-Flash-GGUF"),
+            ):
+                with self.subTest(draft_model=chosen, target=name):
+                    self.assertIs(
+                        upstream._resolve_draft(
+                            family, selection(chosen), None, target(name)
+                        ),
+                        upstream.NO_DRAFT,
+                    )
+        self.assertEqual(len(asked), 1)
+
     def test_draft_model_keeps_the_name_of_a_link_to_a_blob(self):
         # A Hub cache's snapshot links each file to its blob, which has no
         # .gguf name.
