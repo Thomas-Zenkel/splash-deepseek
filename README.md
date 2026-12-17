@@ -31,12 +31,19 @@ cd splash-deepseek
 ```
 
 ```bash
-./splash serve --model AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_M --draft-model unsloth/DeepSeek-V4.1-Flash-1214-GGUF
+./splash serve --model AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_M --draft-model unsloth/DeepSeek-V4.1-Flash-1214-GGUF --route-prior 0.1
 ```
 
 The first start builds the engine and downloads the model (231.5 GB) and the
 DSpark drafter (8 GB). Without `--draft-model` it decodes without a drafter,
 with more memory for experts and a few percent slower on a 48 GB Mac.
+
+`--route-prior 0.1` lets near-ties in the router take an expert already in
+memory instead of reading one from the SSD. On a 48 GB M4 Pro it decoded
+about 21% faster with DSpark (7.5 to 9.1 tok/s) and 12% faster without,
+at +0.05% perplexity (±0.38%) in teacher-forced decoding. Greedy answers then
+depend on what the store holds; leave it out (the default, 0) for exact
+routing. See [`--route-prior`](docs/server.md#streamed-experts).
 See [DeepSeek-V4.1-Flash](#deepseek-v41-flash) below for the other builds.
 
 ---
