@@ -36,7 +36,7 @@ cd splash-deepseek
 
 The first start builds the engine and downloads the model (231.5 GB) and the
 DSpark drafter (8 GB). Without `--draft-model` it decodes without a drafter,
-about 20% slower on prose and with more memory for experts.
+with more memory for experts and a few percent slower on a 48 GB Mac.
 See [DeepSeek-V4.1-Flash](#deepseek-v41-flash) below for the other builds.
 
 ---
@@ -129,10 +129,13 @@ The 1017 drafter does not fit 1214.
 
 The IQ1_M builds (about 121 GB of weights) stream their routed experts from
 the SSD, and their Engram tables (110.6 GB, one part of the split GGUF) always
-stream. A 48 GB Mac serves the 1017 build at 8–11 tokens per second, and with
-DSpark (8 GB, which the experts then lack) about 20% faster on prose, more
-with memory to spare ([drafts](docs/models.md#drafts)). Larger builds
-(IQ2_XXS, IQ2_XS) load too and read more from the SSD per token.
+stream. A 48 GB Mac (M4 Pro) serves the 1214 build at about 8 tokens per
+second without a drafter (7.8–8.3 tok/s over 400-token answers) and 8.4 with
+DSpark, whose 8 GB the experts then lack: about 4% faster there, more with
+memory to spare ([drafts](docs/models.md#drafts)). With DSpark on a 48 GB Mac
+the experts' seven sizes share uniform slots, so the smallest store holds one
+block's experts; `--expert-memory` fixes the store's size for comparisons.
+Larger builds (IQ2_XXS, IQ2_XS) load too and read more from the SSD per token.
 
 Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
 
