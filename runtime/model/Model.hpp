@@ -1093,6 +1093,11 @@ public:
   [[nodiscard]] virtual CommandLimits commandLimits() const noexcept {
     return {.commandRows = ExecutionLimits::prefillTokenBudget, .lanesPastChunk = 1};
   }
+  // The rows before a state boundary that a prefill must still run once the
+  // boundary is planned, beside the draft's window: the most that a layer it
+  // runs over a boundary's rows alone reads (QwenTarget::boundaryReaches). By
+  // default 0, as every layer runs every row.
+  [[nodiscard]] virtual uint32_t boundaryRows() const noexcept { return 0; }
   // By default the attention pairs of one layer, each row attending to every
   // key up to its own (model::denseAttentionPairs, which engine code does not
   // include), in any of its passes, with nothing read.
