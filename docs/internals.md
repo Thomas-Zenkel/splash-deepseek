@@ -1846,7 +1846,16 @@ follows:
   values, in 8x8 simdgroup matrices (`latent_attention_scores_mma`,
   `latent_attention_values_mma`: bf16 products and fp32 weights summed in
   fp32), 6.7 times faster at 256 rows than the passes a decode's few rows
-  take, which split their keys into parts instead.
+  take, which split their keys into parts instead. From Apple10 on the
+  scores, and the indexers' of every group, multiply on the neural
+  accelerator at any row count (`latent_attention_scores_matrix`,
+  `latent_index_scores_matrix`), and the values of more than 16 rows too
+  (`latent_attention_values_matrix`), whose fp32 weights go in as two bf16
+  each, the nearest and what it leaves. Its values threadgroups are too few
+  for a decode's rows to fill the GPU, so those take the simdgroup matrices: 8
+  rows of 640 keys take 49 us on a 64-core M5 Ultra, 79 on the accelerator
+  and 231 in parts; 256 rows take 289 us on the accelerator and 493 in
+  simdgroup matrices.
 - The runtime's arenas hold no paged attention's scratch for it
   (`QwenTargetGeometry::pagedAttention`): the target keeps its own, a
   prefill chunk's and a decode step's, beside them (`qwenTargetScratchBytes`).

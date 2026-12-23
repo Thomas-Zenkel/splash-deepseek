@@ -8,6 +8,22 @@
 
 namespace splash::ops {
 
+namespace {
+
+// The scores of every group of each row, a threadgroup a block of a row's
+// groups: `kernel`, or `matrixKernel` for rows of LATENT_INDEX_MAX_HEADS heads
+// where the device multiplies on the neural accelerator.
+void addScorePass(metal::CommandGraph &graph, const char *kernel, const char *matrixKernel,
+                  metal::BufferList buffers, const LatentIndexParams &params, bool matrix) {
+  matrix = matrix && params.heads == LATENT_INDEX_MAX_HEADS;
+  const uint32_t block = matrix ? LATENT_INDEX_MATRIX_GROUPS : LATENT_INDEX_THREADS;
+  graph.add(matrix ? matrixKernel : kernel, std::move(buffers), params,
+            {params.rows, (params.stride + block - 1) / block, 1},
+            {matrix ? LATENT_INDEX_MATRIX_THREADS : LATENT_INDEX_THREADS, 1, 1});
+}
+
+} // namespace
+
 void LatentIndex::addCompress(metal::CommandGraph &graph, metal::MetalBuffer kv, metal::MetalBuffer gate,
                               metal::MetalBuffer out, uint32_t groups, uint32_t width, uint32_t ratio,
                               bool floatInput) {
@@ -26,7 +42,7 @@ void LatentIndex::addCompress(metal::CommandGraph &graph, metal::MetalBuffer kv,
 void LatentIndex::addScores(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer weights,
                             metal::MetalBuffer keys, metal::MetalBuffer positions, metal::MetalBuffer scores,
                             uint32_t heads, uint32_t groups, uint32_t stride, uint32_t ratio, float weightScale,
-                            uint32_t rows) {
+                            uint32_t rows, bool matrix) {
   if (!rows || !heads || heads > LATENT_INDEX_MAX_HEADS || !stride || !ratio)
     throw std::invalid_argument("invalid latent index shape");
   requireBytes(q, uint64_t{rows} * heads * LATENT_INDEX_DIM * sizeof(uint16_t), "latent index queries");
@@ -34,15 +50,15 @@ void LatentIndex::addScores(metal::CommandGraph &graph, metal::MetalBuffer q, me
   requireBytes(keys, uint64_t{groups} * LATENT_INDEX_DIM * sizeof(uint16_t), "latent index keys");
   requireBytes(positions, uint64_t{rows} * sizeof(uint32_t), "latent index positions");
   requireBytes(scores, uint64_t{rows} * stride * sizeof(float), "latent index scores");
-  graph.add("latent_index_scores",
-            {std::move(q), std::move(weights), std::move(keys), std::move(positions), std::move(scores)},
-            LatentIndexParams{rows, heads, groups, stride, ratio, weightScale, {}},
-            {rows, (stride + LATENT_INDEX_THREADS - 1) / LATENT_INDEX_THREADS, 1}, {LATENT_INDEX_THREADS, 1, 1});
+  addScorePass(graph, "latent_index_scores", "latent_index_scores_matrix",
+               {std::move(q), std::move(weights), std::move(keys), std::move(positions), std::move(scores)},
+               {rows, heads, groups, stride, ratio, weightScale, {}}, matrix);
 }
 
 void LatentIndex::addScores(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer weights,
                             PagedKeys keys, metal::MetalBuffer positions, metal::MetalBuffer scores, uint32_t heads,
-                            uint32_t groups, uint32_t stride, uint32_t ratio, float weightScale, uint32_t rows) {
+                            uint32_t groups, uint32_t stride, uint32_t ratio, float weightScale, uint32_t rows,
+                            bool matrix) {
   if (!rows || !heads || heads > LATENT_INDEX_MAX_HEADS || !stride || !ratio || !keys.pageTable ||
       !keys.kv.extent_pages)
     throw std::invalid_argument("invalid latent index shape");
@@ -50,10 +66,9 @@ void LatentIndex::addScores(metal::CommandGraph &graph, metal::MetalBuffer q, me
   requireBytes(weights, uint64_t{rows} * heads * sizeof(float), "latent index weights");
   requireBytes(positions, uint64_t{rows} * sizeof(uint32_t), "latent index positions");
   requireBytes(scores, uint64_t{rows} * stride * sizeof(float), "latent index scores");
-  graph.add("latent_index_scores_paged",
-            {std::move(q), std::move(weights), std::move(keys.pageTable), std::move(positions), std::move(scores)},
-            LatentIndexParams{rows, heads, groups, stride, ratio, weightScale, keys.kv},
-            {rows, (stride + LATENT_INDEX_THREADS - 1) / LATENT_INDEX_THREADS, 1}, {LATENT_INDEX_THREADS, 1, 1});
+  addScorePass(graph, "latent_index_scores_paged", "latent_index_scores_matrix_paged",
+               {std::move(q), std::move(weights), std::move(keys.pageTable), std::move(positions), std::move(scores)},
+               {rows, heads, groups, stride, ratio, weightScale, keys.kv}, matrix);
 }
 
 void LatentIndex::addStore(metal::CommandGraph &graph, metal::MetalBuffer latents, metal::MetalBuffer indexKeys,

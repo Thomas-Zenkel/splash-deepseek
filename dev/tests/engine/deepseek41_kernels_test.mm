@@ -368,7 +368,7 @@ void routerTest(MetalBackend &backend, uint32_t rows) {
 constexpr uint32_t kHeads = 64, kLatent = LATENT_ATTENTION_DIM, kWindow = 128, kSelected = 512;
 constexpr uint32_t kKeyStride = kWindow + kSelected, kCompressedPool = 2000;
 
-void latentAttentionTest(MetalBackend &backend, const std::vector<uint32_t> &keyCounts) {
+void latentAttentionTest(MetalBackend &backend, const std::vector<uint32_t> &keyCounts, bool matrix) {
   const uint32_t rows = uint32_t(keyCounts.size());
   std::mt19937 rng(17 + rows);
   const auto bf16Randoms = [&](size_t n, float scale) {
@@ -412,7 +412,7 @@ void latentAttentionTest(MetalBackend &backend, const std::vector<uint32_t> &key
   MetalBuffer parts = partBytes ? scratch(backend, partBytes) : MetalBuffer{};
   CommandGraph graph;
   ops::LatentAttention::add(graph, qBuffer, windowBuffer, compressedBuffer, indexBuffer, countBuffer, sinkBuffer,
-                            scores, parts, out, kHeads, kKeyStride, scale, rows);
+                            scores, parts, out, kHeads, kKeyStride, scale, rows, matrix);
   run(backend, graph);
   const std::vector<float> got = download<float>(out, size_t(rows) * kHeads * kLatent);
   double worst = 0.0;
@@ -448,7 +448,7 @@ void latentAttentionTest(MetalBackend &backend, const std::vector<uint32_t> &key
   }
   std::string shape;
   for (uint32_t count : keyCounts) shape += (shape.empty() ? "" : ", ") + std::to_string(count);
-  check(worst < 1e-4, "latent attention, keys per row " + shape + ": each head within 1e-4 of fp64 (" +
+  check(worst < 1e-4, std::string("latent attention") + (matrix ? " on the accelerator" : "") + ", keys per row " + shape + ": each head within 1e-4 of fp64 (" +
                           scientific(worst) + ")");
 }
 
@@ -919,7 +919,7 @@ void compressTest(MetalBackend &backend, uint32_t groups, uint32_t ratio, bool f
                           " rows: the gate's softmax weights within 1e-6 (" + scientific(worst) + ")");
 }
 
-void indexScoresTest(MetalBackend &backend, uint32_t ratio) {
+void indexScoresTest(MetalBackend &backend, uint32_t ratio, bool matrix) {
   constexpr uint32_t heads = 32, dim = LATENT_INDEX_DIM, groups = 600, stride = 640;
   constexpr float weightScale = 1.0f / 64;   // 128^-0.5 * 32^-0.5
   const std::vector<uint32_t> positions{0, 1, 99, 1001, 1199};
@@ -934,7 +934,7 @@ void indexScoresTest(MetalBackend &backend, uint32_t ratio) {
   MetalBuffer scores = scratch(backend, uint64_t{rows} * stride * sizeof(float));
   CommandGraph graph;
   ops::LatentIndex::addScores(graph, qBuffer, weightBuffer, keyBuffer, positionBuffer, scores, heads, groups, stride,
-                              ratio, weightScale, rows);
+                              ratio, weightScale, rows, matrix);
   run(backend, graph);
   const std::vector<float> got = download<float>(scores, size_t(rows) * stride);
   double worst = 0.0;
@@ -962,7 +962,8 @@ void indexScoresTest(MetalBackend &backend, uint32_t ratio) {
       worst = std::max(worst, std::fabs(value - want) / (magnitude + 1e-30));
     }
   }
-  const std::string at = "indexer scores, ratio " + std::to_string(ratio) + ": ";
+  const std::string at =
+      std::string("indexer scores") + (matrix ? " on the accelerator" : "") + ", ratio " + std::to_string(ratio) + ": ";
   check(worst < 1e-6, at + "each reached group within 1e-6 of its terms (" + scientific(worst) + ")");
   check(masked, at + "-inf past the groups each row reaches");
 }
@@ -972,7 +973,7 @@ void indexScoresTest(MetalBackend &backend, uint32_t ratio) {
 // verify's few rows or a prefill's many, whose attention multiplies in
 // simdgroup matrices; its pages spread over extents in a pool of two layers,
 // the second the source's.
-void pagedLatentTest(MetalBackend &backend, uint32_t rows) {
+void pagedLatentTest(MetalBackend &backend, uint32_t rows, bool matrix) {
   constexpr uint32_t committed = 301, ratio = 2;
   const uint32_t end = committed + rows, groups = end / ratio;
   constexpr uint32_t pageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS;
@@ -1038,9 +1039,9 @@ void pagedLatentTest(MetalBackend &backend, uint32_t rows) {
     MetalBuffer fromPages = scratch(backend, uint64_t{rows} * groups * 4), fromPool = scratch(backend, uint64_t{rows} * groups * 4);
     CommandGraph graph;
     ops::LatentIndex::addScores(graph, qBuffer, weightBuffer, paged, positionBuffer, fromPages, indexHeads, groups,
-                                groups, ratio, 1.0f / 64, rows);
+                                groups, ratio, 1.0f / 64, rows, matrix);
     ops::LatentIndex::addScores(graph, qBuffer, weightBuffer, indexKeyBuffer, positionBuffer, fromPool, indexHeads,
-                                groups, groups, ratio, 1.0f / 64, rows);
+                                groups, groups, ratio, 1.0f / 64, rows, matrix);
     run(backend, graph);
     check(std::memcmp(fromPages.contents(), fromPool.contents(), uint64_t{rows} * groups * 4) == 0,
           at + "indexer scores bitwise a pool's of the same keys");
@@ -1119,10 +1120,10 @@ void pagedLatentTest(MetalBackend &backend, uint32_t rows) {
     CommandGraph graph;
     ops::LatentAttention::add(graph, qBuffer, {stepBuffer, ringBuffer, kWindow}, {{}, table, extents.layer(1)},
                               indices, counts, sinkBuffer, scratch(backend, uint64_t{rows} * kHeads * keyStride * 4),
-                              parts(), fromPages, kHeads, keyStride, scale, rows);
+                              parts(), fromPages, kHeads, keyStride, scale, rows, matrix);
     ops::LatentAttention::add(graph, qBuffer, windowBuffer, poolBuffer, indices, counts, sinkBuffer,
                               scratch(backend, uint64_t{rows} * kHeads * keyStride * 4), parts(), fromPools, kHeads,
-                              keyStride, scale, rows);
+                              keyStride, scale, rows, matrix);
     run(backend, graph);
   }
   check(std::memcmp(fromPages.contents(), fromPools.contents(), outBytes) == 0,
@@ -1558,15 +1559,20 @@ int main(int argc, const char *argv[]) {
       // One row, a mix threadgroup's rows exactly and across groups.
       for (uint32_t rows : {1u, 3u, 4u, 5u, 9u}) manifoldHyperTest(backend, rows);
       for (uint32_t rows : {1u, 8u, 33u}) routerTest(backend, rows);
-      // A decode row's full keys; a row of its own latent alone; a verify
-      // step's and a prefill chunk's rows of every count.
-      latentAttentionTest(backend, {kKeyStride});
-      latentAttentionTest(backend, {1});
-      latentAttentionTest(backend, {129, 300, kKeyStride, 37});
-      // A prefill's rows, in simdgroup matrices, of key counts about the
-      // blocks of their passes (64 keys scored, 32 summed, at a time).
-      latentAttentionTest(backend, {1, 2, 7, 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200, 255, 256, 257, 300, 511,
-                                    512, 513, 600, kKeyStride});
+      // In simdgroup matrices and parts, then on the neural accelerator where
+      // the device has it: a decode row's full keys; a row of its own latent
+      // alone; a verify step's rows; and a prefill's, of key counts about the
+      // blocks of their passes (64 or 32 keys scored, 64 or 32 summed, at a
+      // time).
+      std::vector<bool> paths{false};
+      if (backend.capabilities().appleGpuFamily >= 10) paths.push_back(true);
+      for (const bool matrix : paths) {
+        latentAttentionTest(backend, {kKeyStride}, matrix);
+        latentAttentionTest(backend, {1}, matrix);
+        latentAttentionTest(backend, {129, 300, kKeyStride, 37}, matrix);
+        latentAttentionTest(backend, {1, 2, 7, 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200, 255, 256, 257, 300,
+                                      511, 512, 513, 600, kKeyStride}, matrix);
+      }
       keyListTest(backend);
       streamInitTest(backend);
       streamMeanTest(backend);
@@ -1579,12 +1585,14 @@ int main(int argc, const char *argv[]) {
       compressTest(backend, 37, 2, false);
       compressTest(backend, 5, 1, false);
       compressTest(backend, 37, 2, true);
-      indexScoresTest(backend, 2);
-      indexScoresTest(backend, 1);
       // A verify step's rows, and a prefill's, whose attention multiplies in
-      // simdgroup matrices.
-      pagedLatentTest(backend, 5);
-      pagedLatentTest(backend, 24);
+      // matrices.
+      for (const bool matrix : paths) {
+        indexScoresTest(backend, 2, matrix);
+        indexScoresTest(backend, 1, matrix);
+        pagedLatentTest(backend, 5, matrix);
+        pagedLatentTest(backend, 24, matrix);
+      }
       selectTest(backend);
       // Blocks of 8 groups; keep the top 16 blocks; rows reaching 0, 9, 1000
       // and every group.

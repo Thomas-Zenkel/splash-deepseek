@@ -218,6 +218,7 @@ DeepSeek41Target::DeepSeek41Target(const DeepSeek41Weights &weights, const QwenT
     throw std::invalid_argument("DeepSeek-V4.1 runs with its Engram tables streaming, which these weights do not");
   mhc_ = {layout.hiddenSize, d_.sinkhornIterations, d_.hcEpsilon, d_.normEpsilon};
   moeShape_ = geometry_.moeBlockShape();
+  matrix_ = backend_.capabilities().gpuClass() != GpuClass::Apple9;
   for (uint32_t layer = 0; layer < layout.layers; ++layer)
     if (DeepSeek41Dimensions::has(d_.compressorLayers, layer)) {
       pairedOf_.push_back(DeepSeek41Dimensions::has(d_.pairedLayers, layer)
@@ -422,7 +423,7 @@ void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, 
                       indexer.weights.blocks().segments.front(), s.indexWeights, m, heads, 0,
                       ops::FloatOutput::Float32, ops::FloatTile::Simdgroup);
     ops::LatentIndex::addScores(graph, s.indexRotated, s.indexWeights, {sequence.pageTable, kvLayers[source]},
-                                positions, s.indexScores, heads, groups, groups, ratio, scale, m);
+                                positions, s.indexScores, heads, groups, groups, ratio, scale, m, matrix_);
     const metal::MetalBuffer kept = rowsOf<uint32_t>(s.kept, row, m, keptStride);
     if (index == d_.candidateLayer) {
       ops::LatentIndex::addBlocks(graph, s.indexScores, positions, s.blockScores, groups, groups, block, ratio, m);
@@ -506,7 +507,7 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
           {rowsOf<uint16_t>(latents, sequence.rowBegin, sequence.rows, kLatent), ring(sequence.stateIn, index), window},
           {{}, sequence.pageTable, kvLayers[source]}, keyIndices, keyCounts, layer.sinks,
           rowsOf<float>(s.scores, at, count, heads * keyStride), s.parts,
-          rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count);
+          rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count, matrix_);
     }
     ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
                              {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, n);
