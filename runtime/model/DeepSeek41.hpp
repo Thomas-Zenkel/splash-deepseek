@@ -242,9 +242,9 @@ struct DeepSeek41Weights final : QwenTargetWeightsBase {
   [[nodiscard]] EngramHashTables engramHash() const noexcept;
 };
 
-// The Engram's tables in the target's GGUF: per_layer_token_embd, the IQ4_NL
-// rows of a head's values of every Engram layer's heads, back to back as one
-// table in whichever part of the split GGUF holds it (the file `file` of the
+// The Engram's tables in the target's GGUF: per_layer_token_embd, the rows of
+// a head's values of every Engram layer's heads as stored, in any format a
+// table streams in (gguf::tableRows), back to back as one table in whichever part of the split GGUF holds it (the file `file` of the
 // target's: the last of the 1017 releases, the third of seven of
 // AtomicChat's 1214 ones), which one row store streams
 // (DeepSeek41Weights::streamedTable).
@@ -254,7 +254,7 @@ struct DeepSeek41EngramTables final {
   uint32_t format = 0;
 };
 // The Engram's tables the target GGUF `target` holds. Throws unless they are
-// rows of IQ4_NL of the Engram's head width.
+// rows of such a format, of the Engram's head width.
 [[nodiscard]] DeepSeek41EngramTables deepSeek41EngramTables(const GgufFile &target, const DeepSeek41Layout &layout);
 // The Engram hash the target GGUF's metadata states for the `tableRows` rows
 // of its tables (deepseek41.engram.token_map and the ple.* arrays), in
