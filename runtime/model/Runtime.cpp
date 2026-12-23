@@ -910,8 +910,11 @@ struct Runtime::Impl {
                                                  geometry.target.hyperConnected());
     if (value.verifyRows == VerifyRows::Auto) {
       // DSpark's confidences are its own: its lanes' models start from its
-      // prior.
-      verifyBudget.emplace(model.draft.layout.dspark() ? VerifyBudget::kDSparkPrior : VerifyBudget::kPrior);
+      // priors.
+      if (model.draft.layout.dspark())
+        verifyBudget.emplace(VerifyBudget::kDSparkPrior, VerifyBudget::kDSparkSampledPrior);
+      else
+        verifyBudget.emplace(VerifyBudget::kPrior);
       if (model.expertStore()) {
         costLine.emplace(stepClasses);
       } else if (drafts()) {

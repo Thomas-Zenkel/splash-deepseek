@@ -1306,13 +1306,18 @@ noise tokens (the target's embedding of the GGUF's
 `tokenizer.ggml.mask_token_id`, 128799, which becomes the target's mask
 token), whose rows attend each other and their lane's ring of the last 128
 positions; the target's head gives their logits, and the Markov head's chain
-from the anchor proposes each row's token, the argmax of its logits plus the
-bias it projects from the embedding of the token before it, at the confidence
-of the sigmoid of the confidence head's score (`dspark_markov_step`). Its
-proposals are a lane's tree, a chain (`dspark_tree`): each row's draft
-probability is its confidence, and none draws children, so a sampled row draws
-from the target's distribution and its lane keeps a proposal where it is that
-draw. A host chain takes the chain's place: the tokens a grammar or a thinking
+from the anchor proposes each row's token from its logits plus the bias it
+projects from the embedding of the token before it, at the confidence of the
+sigmoid of the confidence head's score (`dspark_markov_step`): their argmax in
+a greedy lane, and in a sampled one a draw from the softmax of their 16
+largest at the lane's temperature. Its proposals are a lane's tree, a chain
+(`dspark_tree`), each row's draft probability its confidence. A sampled lane's
+row tests its proposal as a DFlash2 draft's draw, by rejection against the
+distribution it was drawn from, so it keeps it as often as any coupling of the
+two distributions can and its tokens stay draws from the target's: over an
+agent's turns at temperature 1 and top-p 0.95 the first proposal was kept 83%
+of the time, against 62% for the argmax, which a sampled row keeps only where
+the target draws it. A host chain takes the chain's place: the tokens a grammar or a thinking
 end forces, or a prompt-lookup chain where its chances promise more tokens
 than DSpark's last tree's. A cycle verifies at most its anchor and the five
 proposals, the rows the selector lays out as for a DFlash2 draft; the target
@@ -1330,10 +1335,13 @@ target accepting 68-80% of them; with a decode step's load split around its
 resident experts' passes and its experts' repack writing whole tiles
 ([Streamed experts](server.md#streamed-experts)), 13.15 (12.67 to 13.47) against 10.8.
 Its own work takes about 10 ms of a cycle. Its cycles' verify budget starts
-from a prior of its own (`VerifyBudget::kDSparkPrior`, slope 0.82, its
-proposals' intercepts 0 to 0.4), the fit of its labels, as the budget's prior
-from Qwen's DFlash2 drafts underrates its later proposals by 0.6 to 1.2 in
-logit until its own labels outweigh it.
+from priors of its own, the fits of its labels: a greedy lane's
+(`VerifyBudget::kDSparkPrior`, slope 0.82, its proposals' intercepts 0 to 0.4),
+as the budget's prior from Qwen's DFlash2 drafts underrates its later
+proposals by 0.6 to 1.2 in logit until its own labels outweigh it, and a
+sampled lane's (`VerifyBudget::kDSparkSampledPrior`, slope 0.95, 0 to 0.2),
+whose drawn proposals are kept more nearly as often as the confidence head
+says.
 
 ## Loop adapters
 

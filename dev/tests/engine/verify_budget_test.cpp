@@ -306,6 +306,17 @@ void aDraftsOwnPrior() {
               budget.acceptance(false) != VerifyBudget::fit(labels, VerifyBudget::kDSparkPrior),
           "the refit was not held to the budget's prior");
   require(budget.acceptance(true) == VerifyBudget::kDSparkPrior, "a greedy refit moved the sampled lanes' model");
+  // With one of its sampled lanes' own: they start from it and are held to it.
+  VerifyBudget two(VerifyBudget::kDSparkPrior, VerifyBudget::kDSparkSampledPrior);
+  require(two.acceptance(false) == VerifyBudget::kDSparkPrior &&
+              two.acceptance(true) == VerifyBudget::kDSparkSampledPrior,
+          "the budget did not start from its two priors");
+  lane.samples = true;
+  for (uint32_t cycle = 0; cycle < VerifyBudget::kRefitCycles; ++cycle) two.observe(std::array{lane});
+  require(two.acceptance(true) == VerifyBudget::fit(two.labels(true), VerifyBudget::kDSparkSampledPrior,
+                                                    VerifyBudget::kDSparkSampledPrior) &&
+              two.acceptance(false) == VerifyBudget::kDSparkPrior,
+          "the sampled lanes' refit was not held to their prior");
   const std::vector<VerifyBudget::Label> few{{0, 2.0F, false}, {1, -1.0F, true}, {0, 0.5F, true}};
   const VerifyBudget::Acceptance shrunk =
       VerifyBudget::fit(few, VerifyBudget::kDSparkPrior, VerifyBudget::kDSparkPrior);
