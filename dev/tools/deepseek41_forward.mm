@@ -987,8 +987,8 @@ int main(int argc, const char *argv[]) {
       const auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
       const model::ExpertStoreOptions experts{.memoryBytes = uint64_t(std::stod(argv[4]) * (1ull << 30)),
                                               .readers = readers};
-      model::GgufTargetLoader files(backend, images, model::findTargetGgufs(argv[2]), layout.ggufArchitecture, layout,
-                                    {}, experts);
+      model::GgufTargetLoader files(backend, images, model::findTargetGgufs(argv[2]), model::ggufTargetPlan(layout), {},
+                                    experts);
       const model::DeepSeek41Weights weights = model::loadDeepSeek41Weights(backend, layout, files);
       std::printf("loaded in %.1f s\n", seconds());
       const bool compared = std::filesystem::exists(reference + "/streams.npy");
