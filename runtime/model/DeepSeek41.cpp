@@ -93,6 +93,17 @@ DeepSeek41LayerWeights readDeepSeek41Layer(WeightFile &file, const BlockTargetFo
   return layer;
 }
 
+std::vector<uint32_t> deepSeek41BoundaryReaches(const DeepSeek41Layout &layout) {
+  const DeepSeek41Dimensions &d = layout.deepseek;
+  std::vector<uint32_t> reaches;
+  if (!d.compressorLayers) return reaches;
+  const uint32_t source = static_cast<uint32_t>(std::bit_width(d.compressorLayers)) - 1;
+  if (DeepSeek41Dimensions::has(d.pairedLayers, source) || d.engramLayers >> source) return reaches;
+  for (uint32_t layer = source; layer < layout.layers; ++layer)
+    reaches.push_back((layout.layers - layer) * (layout.slidingWindow - 1) + 1);
+  return reaches;
+}
+
 std::vector<float> deepSeek41RopeFrequencies(const DeepSeek41Layout &layout, bool compressed) {
   const DeepSeek41Dimensions &d = layout.deepseek;
   const uint32_t dim = 2 * layout.rotaryPairs;

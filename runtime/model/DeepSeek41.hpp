@@ -324,6 +324,16 @@ class WeightFile;
 // compressor and an indexer layer, all of them among its layers.
 void requireDeepSeek41Layout(const DeepSeek41Layout &layout);
 
+// The rows before a state boundary (a cached state, or the prompt's end) that
+// each layer from the last KV source's on reads, in order. Those layers read
+// nothing of an earlier row but its latent, inside their window, and that
+// source's groups, which are of its own layer's input. So the last reads the
+// window, whose latents the boundary's state holds, and each one before it a
+// window less its own row more: 2541 rows at layer 20 of 40, 128 at layer 39,
+// 1335 in the mean. Empty where a state needs every row of them: a source of
+// paired groups, whose open group a state holds, or an Engram among them.
+[[nodiscard]] std::vector<uint32_t> deepSeek41BoundaryReaches(const DeepSeek41Layout &layout);
+
 // RoPE's inverse frequencies of the layout's pairs: of a compressed layer,
 // base compress_rope_theta stretched by YaRN, else rope_theta (the
 // reference's rope_angles).

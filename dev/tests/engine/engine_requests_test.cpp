@@ -496,6 +496,45 @@ void testLateSiblingBoundaryNeedsAWholeDraftWindow() {
           "the checkpoint a late sibling shares was not published as a junction");
 }
 
+// It also needs the rows before it that the target's last layers read
+// (Model::boundaryRows): 2080 tokens past the producer's command end
+// (7232 past 5152) are a draft window but not 2541 rows, 2560 (7712) are both.
+// The sibling that gets none resumes at the checkpoint at 4096.
+void testLateSiblingBoundaryNeedsTheRowsTheTargetReads() {
+  for (const uint32_t rows : {0U, 2541U})
+    for (const uint32_t shared : {7232U, 7712U}) {
+      test::EngineHarness h({.pages = 2048});
+      h.model.rowsBeforeBoundary = rows;
+      std::vector<uint32_t> prompt(12001);
+      std::iota(prompt.begin(), prompt.end(), 1);
+      h.engine.submit(request(1, std::vector<uint32_t>(prompt.begin(), prompt.begin() + 1057)));
+      h.runUntilIdle();
+      h.engine.submit(request(2, prompt));
+      double now = 1;
+      tickUntil(h, now,
+                [&] {
+                  return !h.engine.commandInFlight() && h.model.requests.contains(2) &&
+                         h.model.requests.at(2).position == 3104;
+                },
+                "the producer did not run its first command");
+      h.model.holdPrefillUntil = std::make_shared<std::atomic<bool>>(false);
+      static_cast<void>(tickAt(h, now++));
+      require(h.engine.commandInFlight() && h.model.requests.at(2).position == 5152,
+              "the producer's command did not pass its checkpoint");
+      std::vector<uint32_t> branch(prompt.begin(), prompt.begin() + shared);
+      branch.resize(shared + 200, 9);
+      h.engine.submit(request(3, branch));
+      *h.model.holdPrefillUntil = true;
+      h.runUntilIdle();
+      const auto found = std::find(h.events.startIds.begin(), h.events.startIds.end(), 3);
+      const uint32_t start = h.events.starts.at(static_cast<size_t>(found - h.events.startIds.begin()));
+      require(h.events.completedCount == 3 && h.events.failedCount == 0 &&
+                  start == (shared == 7232 && rows ? 4096 : shared),
+              "a late sibling of " + std::to_string(shared) + " shared tokens resumed from " + std::to_string(start) +
+                  " where the target reads " + std::to_string(rows) + " rows before a boundary");
+    }
+}
+
 // A late sibling sharing the producer's prompt up to its planned checkpoint
 // (6144) or past it (6784) gets that checkpoint, or a junction after it, as its
 // junction; the producer's next command ends there, and a junction past the
@@ -3772,6 +3811,8 @@ std::span<const test::TestCase> requestsTests() {
       {"testSharedPrefillHonorsPriorityAndLateArrival", testSharedPrefillHonorsPriorityAndLateArrival},
       {"testLateSharedPrefillExtendsTheProducerPlan", testLateSharedPrefillExtendsTheProducerPlan},
       {"testLateSiblingBoundaryNeedsAWholeDraftWindow", testLateSiblingBoundaryNeedsAWholeDraftWindow},
+      {"testLateSiblingBoundaryNeedsTheRowsTheTargetReads",
+       testLateSiblingBoundaryNeedsTheRowsTheTargetReads},
       {"testLateSiblingJunctionAtOrPastAPlannedCheckpoint", testLateSiblingJunctionAtOrPastAPlannedCheckpoint},
       {"testSharedJunctionAtACheckpointIsReusable", testSharedJunctionAtACheckpointIsReusable},
       {"testSharedPrefillCapacityFailureDoesNotDeadlock", testSharedPrefillCapacityFailureDoesNotDeadlock},

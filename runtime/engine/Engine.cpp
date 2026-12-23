@@ -1443,11 +1443,11 @@ bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,
     found->disposable = found->disposable && disposable;
     return false;
   }
-  // The draft plan captures a new boundary's window from the planned
-  // boundary before it, from `after` when the lane's draft state is
-  // complete there, or whole past `after` (planDraftContext).
+  // The draft plan captures a new boundary's window, and the target runs its
+  // rows, from the planned boundary before it, from `after` when the lane's
+  // state is complete there, or whole past `after` (planDraftContext).
   if (!completeAfter && found == remaining &&
-      tokens - after < model::ExecutionLimits::draftContextTokens)
+      tokens - after < std::max(model::ExecutionLimits::draftContextTokens, model_.boundaryRows()))
     return false;
   active.stateBoundaries.insert(found, {tokens, disposable});
   return true;

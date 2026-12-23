@@ -1152,9 +1152,27 @@ void checkPrefillAttentionHistory() {
   require(splitsAfter(65'536) > splitsAfter(0), "a chunk's attention plan does not follow its history");
 }
 
+// DeepSeek-V4.1's layers from its last KV source's on read the last window
+// before a boundary, and a window less a row more for each layer after them;
+// none where their state needs every row, of a last source of paired groups or
+// under an Engram.
+void checkBoundaryReaches() {
+  const model::DeepSeek41Layout layout;
+  const std::vector<uint32_t> reaches = model::deepSeek41BoundaryReaches(layout);
+  bool steps = reaches.size() == 20 && reaches.front() == 2541 && reaches.back() == 128;
+  for (size_t i = 1; i < reaches.size(); ++i) steps = steps && reaches[i - 1] - reaches[i] == 127;
+  require(steps, "DeepSeek-V4.1's last layers read other rows before a boundary");
+  model::DeepSeek41Layout paired = layout, engram = layout;
+  paired.deepseek.pairedLayers |= uint64_t{1} << 20;
+  engram.deepseek.engramLayers |= uint64_t{1} << 30;
+  require(model::deepSeek41BoundaryReaches(paired).empty() && model::deepSeek41BoundaryReaches(engram).empty(),
+          "layers whose state needs every row run fewer");
+}
+
 int main() {
   try {
     checkPrefillAttentionHistory();
+    checkBoundaryReaches();
     checkUnsizedProjection();
     checkCaptureLayers();
     checkGdnWidths();

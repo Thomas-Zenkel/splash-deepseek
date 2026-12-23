@@ -1850,6 +1850,20 @@ follows:
 - The runtime's arenas hold no paged attention's scratch for it
   (`QwenTargetGeometry::pagedAttention`): the target keeps its own, a
   prefill chunk's and a decode step's, beside them (`qwenTargetScratchBytes`).
+- A prefill runs the layers from the last KV source's on, 20 to 39, over the
+  rows a state boundary reads alone (`deepSeek41BoundaryReaches`). Those
+  layers read nothing of an earlier row but its latent, inside their window,
+  and that source's groups, which layer 20 makes of its own input for every
+  row; so of the rows before a cached state or the prompt's end, layer 39
+  reads the 128 of its window, whose latents the state holds, and each layer
+  before it 127 more, to 2541 at layer 20 and 1335 in the mean. A command
+  without a boundary in reach runs none of them. Each layer's part of a chunk
+  starts at a multiple of 256 rows, on the expert kernels the first part's
+  rows choose.
+  An expert with one or two routes in a step runs on a kernel of its own
+  whose sums round otherwise, and which experts those are depends on the
+  step's rows, so the logits are those of every row's to rounding, not to the
+  bit.
 - The Engram layers' table rows stream from the split GGUF's last part, one
   table of every Engram layer's heads whose hash the metadata states; each
   layer's offsets count from its own first row, where the metadata's
@@ -3355,7 +3369,8 @@ through the ordinary cache restore path. Waiting requests hold no lane or KV
 pages and return to ordinary admission when no useful producer remains. A
 producer's command ends at the boundary a waiting request resumes from. Late
 arrivals can extend the plan where a whole draft window can still be captured
-for the new boundary.
+for the new boundary, and the rows before it that a target's last layers read
+(`Model::boundaryRows`).
 Higher-priority work does not wait for a lower-priority producer. `/status` exposes
 `scheduler.waiting_prefix` separately from resource waits.
 

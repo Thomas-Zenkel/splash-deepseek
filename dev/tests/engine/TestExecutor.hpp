@@ -601,6 +601,7 @@ public:
   // A command holds groupRows rows in up to `passes` passes over as many
   // layers, the rows of one lane at most past a chunk, and streams the
   // history of one lane at most; it runs `lanes` lanes.
+  uint32_t boundaryRows() const noexcept override { return rowsBeforeBoundary; }
   model::CommandLimits commandLimits() const noexcept override {
     return {.commandRows = groupRows,
             .layers = passes,
@@ -1018,6 +1019,8 @@ public:
   bool firstTokens = false;
   std::shared_ptr<std::atomic<bool>> holdDecodeUntil;
   std::shared_ptr<std::atomic<bool>> holdPrefillUntil;
+  // The rows a target's last layers read before a boundary.
+  uint32_t rowsBeforeBoundary = 0;
   // Set, each prefill command is two: the first runs until the flag is
   // true, and the engine's advance() then runs the second (StagedTicket).
   std::shared_ptr<std::atomic<bool>> stagePrefillUntil;
