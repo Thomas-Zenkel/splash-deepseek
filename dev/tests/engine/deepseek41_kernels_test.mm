@@ -616,6 +616,29 @@ void streamMeanTest(MetalBackend &backend) {
   check(same, "manifold hyper-connection stream mean: each row's streams averaged into its slot alone");
 }
 
+// What a step of DSpark's Markov chain writes of its sampled lanes' draws, as
+// the selector's buffers lay it out (DSparkStepParams).
+struct DSparkDraws {
+  DSparkDraws(MetalBackend &backend, uint32_t lanes)
+      : candidates(scratch(backend, uint64_t{lanes} * SPLASH_DRAFT_PROPOSAL_TOKENS * SPLASH_DRAFT_CANDIDATES * 4)),
+        next(scratch(backend, uint64_t{lanes} * SPLASH_TARGET_VERIFY_ROWS * SPLASH_DRAFT_CANDIDATES * 4)),
+        draws(upload(backend,
+                     std::vector<uint8_t>(lanes * SPLASH_TARGET_VERIFY_ROWS * SPLASH_TREE_CHILDREN, 0x11))) {}
+  [[nodiscard]] uint32_t candidate(uint32_t lane, uint32_t position, uint32_t c) const {
+    return static_cast<const uint32_t *>(
+        candidates.contents())[(size_t(lane) * SPLASH_DRAFT_PROPOSAL_TOKENS + position) * SPLASH_DRAFT_CANDIDATES + c];
+  }
+  [[nodiscard]] float probability(uint32_t lane, uint32_t row, uint32_t c) const {
+    return static_cast<const float *>(
+        next.contents())[(size_t(lane) * SPLASH_TARGET_VERIFY_ROWS + row) * SPLASH_DRAFT_CANDIDATES + c];
+  }
+  [[nodiscard]] uint8_t draw(uint32_t lane, uint32_t row) const {
+    return static_cast<const uint8_t *>(
+        draws.contents())[(size_t(lane) * SPLASH_TARGET_VERIFY_ROWS + row) * SPLASH_TREE_CHILDREN];
+  }
+  MetalBuffer candidates, next, draws;
+};
+
 // Step `position` of DSpark's Markov chain (kernels/decode/dspark.metal) of
 // three lanes over the model's vocabulary: each lane's token, the argmax of
 // its row's logits plus its bias, the lower id of two tied tokens; its
@@ -645,11 +668,13 @@ void markovStepTest(MetalBackend &backend, uint32_t position) {
   MetalBuffer tokens = upload(backend, std::vector<uint32_t>(lanes * proposals, sentinel));
   MetalBuffer confidence = upload(backend, std::vector<float>(lanes * proposals, -1.0f));
   MetalBuffer previous = upload(backend, std::vector<uint32_t>(lanes, sentinel));
-  const DSparkStepParams params{lanes, vocabulary, kHidden, rank, block, position, laneRows};
+  const DSparkStepParams params{lanes, vocabulary, kHidden, rank, block, position, laneRows, {}, {}};
+  const DSparkDraws drawn(backend, lanes);
   CommandGraph graph;
-  graph.add("dspark_markov_step",
-            {logitBuffer, biasBuffer, streamBuffer, mixBuffer, markovBuffer, weightBuffer, tokens, confidence, previous},
-            params, {lanes, 1, 1}, {DSPARK_STEP_THREADS, 1, 1});
+  ops::DSparkMarkov::addStep(graph,
+                             {logitBuffer, biasBuffer, streamBuffer, mixBuffer, markovBuffer, weightBuffer, tokens,
+                              confidence, previous, drawn.candidates, drawn.next, drawn.draws},
+                             params);
   run(backend, graph);
   const std::vector<uint32_t> gotTokens = download<uint32_t>(tokens, lanes * proposals);
   const std::vector<float> gotConfidence = download<float>(confidence, lanes * proposals);
@@ -690,6 +715,105 @@ void markovStepTest(MetalBackend &backend, uint32_t position) {
   check(tokensOk, step + ": each lane's token the argmax of its logits plus its bias, the lower of tied ones");
   check(confidenceOk, step + ": the confidence head's sigmoid within 1e-5 (" + scientific(worst) + ")");
   check(untouched, step + ": no other proposal position written");
+  bool undrawn = true;
+  for (uint32_t lane = 0; lane < lanes; ++lane) undrawn = undrawn && drawn.draw(lane, position) == 0xff;
+  check(undrawn, step + ": a greedy lane's row draws no child");
+}
+
+// The step's token in sampled lanes, at temperatures 1 and 0.6, beside a
+// greedy one: each sampled lane's candidates the 16 largest sums of its row,
+// the likeliest first (the lower token among tied ones), their probabilities
+// the softmax of those at its temperature, its token the candidate the row's
+// draw names. Over 4096 seeds each candidate is drawn as often as its
+// probability says, to within 5 standard deviations.
+void markovDrawTest(MetalBackend &backend) {
+  constexpr uint32_t lanes = 3, laneRows = 8, vocabulary = 5000, hidden = 32, rank = 256, block = 5, position = 1;
+  constexpr uint32_t proposals = SPLASH_DRAFT_PROPOSAL_TOKENS, wide = SPLASH_DRAFT_CANDIDATES, seeds = 4096;
+  constexpr uint32_t rows = lanes * laneRows;
+  std::mt19937 rng(97);
+  std::vector<float> logits = randoms(rng, size_t(rows) * vocabulary, 1.0f);
+  const std::vector<float> bias = randoms(rng, size_t(lanes) * vocabulary, 0.5f);
+  // Lane 1's row ties two tokens at its largest sum.
+  for (const uint32_t token : {4000u, 77u})
+    logits[(size_t(laneRows) + position) * vocabulary + token] = 6.0f - bias[size_t(vocabulary) + token];
+  MetalBuffer logitBuffer = upload(backend, logits), biasBuffer = upload(backend, bias);
+  MetalBuffer streams = upload(backend, std::vector<float>(size_t(rows) * kStreams * hidden, 0.0f));
+  MetalBuffer mixes = upload(backend, std::vector<float>(size_t(rows) * kMixes, 0.0f));
+  MetalBuffer markov = upload(backend, std::vector<uint16_t>(size_t(lanes) * rank, 0));
+  MetalBuffer weights = upload(backend, std::vector<float>(hidden + rank, 0.0f));
+  DSparkStepParams params{lanes, vocabulary, hidden, rank, block, position, laneRows, {0.0f, 1.0f, 0.6f}, {}};
+  std::vector<std::array<uint32_t, wide>> ids(lanes);
+  std::vector<std::array<double, wide>> want(lanes);
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    std::vector<std::pair<float, uint32_t>> sums(vocabulary);
+    for (uint32_t token = 0; token < vocabulary; ++token)
+      sums[token] = {logits[(size_t(lane) * laneRows + position) * vocabulary + token] +
+                         bias[size_t(lane) * vocabulary + token],
+                     token};
+    std::partial_sort(sums.begin(), sums.begin() + wide, sums.end(), [](const auto &a, const auto &b) {
+      return a.first > b.first || (a.first == b.first && a.second < b.second);
+    });
+    double mass = 0.0;
+    for (uint32_t i = 0; i < wide; ++i) {
+      ids[lane][i] = sums[i].second;
+      mass += want[lane][i] =
+          lane ? std::exp((double(sums[i].first) - sums[0].first) / double(params.temperature[lane])) : 0.0;
+    }
+    for (double &value : want[lane]) value /= lane ? mass : 1.0;
+  }
+  std::vector<std::array<uint32_t, wide>> drawnTimes(lanes);
+  bool candidatesOk = true, tokensOk = true, greedy = true;
+  double worst = 0.0;
+  constexpr uint32_t perRun = 256;
+  for (uint32_t seed = 0; seed < seeds; seed += perRun) {
+    std::vector<MetalBuffer> tokens;
+    std::vector<DSparkDraws> draws;
+    CommandGraph graph;
+    for (uint32_t i = 0; i < perRun; ++i) {
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        params.noise[lane][0] = uint32_t(rng());
+        params.noise[lane][1] = uint32_t(rng());
+      }
+      tokens.push_back(scratch(backend, lanes * proposals * 4));
+      draws.emplace_back(backend, lanes);
+      ops::DSparkMarkov::addStep(graph,
+                                 {logitBuffer, biasBuffer, streams, mixes, markov, weights, tokens.back(),
+                                  scratch(backend, lanes * proposals * 4), scratch(backend, lanes * 4),
+                                  draws.back().candidates, draws.back().next, draws.back().draws},
+                                 params);
+    }
+    run(backend, graph);
+    for (uint32_t i = 0; i < perRun; ++i) {
+      const std::vector<uint32_t> token = download<uint32_t>(tokens[i], lanes * proposals);
+      greedy = greedy && draws[i].draw(0, position) == 0xff && token[position] == ids[0][0];
+      for (uint32_t lane = 1; lane < lanes; ++lane) {
+        const uint8_t draw = draws[i].draw(lane, position);
+        if (draw >= wide) {
+          tokensOk = false;
+          continue;
+        }
+        ++drawnTimes[lane][draw];
+        tokensOk = tokensOk && token[size_t(lane) * proposals + position] == ids[lane][draw];
+        for (uint32_t c = 0; c < wide; ++c) {
+          candidatesOk = candidatesOk && draws[i].candidate(lane, position, c) == ids[lane][c];
+          worst = std::max(worst, std::fabs(draws[i].probability(lane, position, c) - want[lane][c]));
+        }
+      }
+    }
+  }
+  double deviations = 0.0;
+  for (uint32_t lane = 1; lane < lanes; ++lane)
+    for (uint32_t c = 0; c < wide; ++c) {
+      const double p = want[lane][c];
+      deviations = std::max(deviations,
+                            std::fabs(drawnTimes[lane][c] - seeds * p) / std::sqrt(std::max(seeds * p * (1 - p), 1.0)));
+    }
+  check(ids[1][0] == 77 && ids[1][1] == 4000 && candidatesOk && worst <= 1e-5,
+        "DSpark Markov draw: a sampled row's 16 largest sums, the likeliest first, at their softmax (" +
+            scientific(worst) + ")");
+  check(tokensOk && greedy, "DSpark Markov draw: a sampled lane's token its row's draw, a greedy lane's the argmax");
+  check(deviations < 5.0, "DSpark Markov draw: each candidate drawn at its probability (" + scientific(deviations) +
+                              " standard deviations)");
 }
 
 // DSpark's trees (dspark_tree) of three lanes: lane 0 the chain of its
@@ -697,8 +821,9 @@ void markovStepTest(MetalBackend &backend, uint32_t position) {
 // row's estimate the product of the calibrated chances along its path; lane
 // 1 the same, no deeper than its depth of 2; lane 2 a host chain of 4
 // tokens, of no draft probability, estimated at its rates' products. Every
-// row a chain's (each row's parent the row before it), drawing no children,
-// its cap 1; nothing past a lane's rows is written.
+// row a chain's (each row's parent the row before it), its cap 1, drawing no
+// child but the one its Markov step wrote where a proposal of the block
+// follows it; nothing past a lane's rows is written.
 void dsparkTreeTest(MetalBackend &backend) {
   constexpr uint32_t lanes = 3, block = 5, rows = SPLASH_TARGET_VERIFY_ROWS, proposals = SPLASH_DRAFT_PROPOSAL_TOKENS;
   constexpr uint32_t chainTokens = SPLASH_TREE_CHAIN_TOKENS, agreements = SPLASH_TREE_AGREEMENTS;
@@ -750,7 +875,8 @@ void dsparkTreeTest(MetalBackend &backend) {
       shape = shape && tree.ancestors == (2u << row) - 1 && tree.depth == row &&
               tree.parent == (row ? row - 1 : SPLASH_TREE_ROOT) && gotCaps[at] == 1.0f;
       for (uint32_t child = 0; child < SPLASH_TREE_CHILDREN; ++child)
-        shape = shape && gotDraws[at * SPLASH_TREE_CHILDREN + child] == 0xff;
+        shape = shape && gotDraws[at * SPLASH_TREE_CHILDREN + child] ==
+                             (!child && lane != 2 && row < block ? 0x11 : 0xff);
       uint32_t token = params.anchor[lane];
       double q = 1.0;
       if (row && lane == 2) {
@@ -767,7 +893,7 @@ void dsparkTreeTest(MetalBackend &backend) {
       worst = std::max(worst, std::fabs(gotScores[2 * at + 1] - estimate));
     }
   }
-  check(shape, "DSpark trees: each lane a chain of its rows, no deeper than its depth, drawing no children");
+  check(shape, "DSpark trees: each lane a chain of its rows, no deeper than its depth, drawing its steps' children alone");
   check(values && worst <= 1e-5,
         "DSpark trees: the proposals' or the host chain's tokens, probabilities and estimates (" + scientific(worst) +
             ")");
@@ -1573,6 +1699,7 @@ int main(int argc, const char *argv[]) {
       // A step inside DSpark's block, and its last.
       markovStepTest(backend, 2);
       markovStepTest(backend, 4);
+      markovDrawTest(backend);
       dsparkTreeTest(backend);
       laneRowsTest(backend);
       compressTest(backend, 1, 2, false);

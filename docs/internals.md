@@ -1832,9 +1832,12 @@ follows:
   (`dspark_tree`), its confidences their draft probabilities, or a host chain
   in their place: the tokens a grammar or a thinking end forces, or a lookup
   chain where its chances promise more than DSpark's last tree; without a
-  draft a lane's tree is its anchor and its host chain. Neither draws
-  children, so a sampled row draws from the target's distribution and a lane
-  keeps a proposal where it is that draw.
+  draft a lane's tree is its anchor and its host chain. A sampled lane's row
+  before a DSpark proposal has it as its one drawn child, beside the 16
+  candidates and probabilities it was drawn from (`dspark_markov_step`), which
+  the rejection sampling of a DFlash2 draft's draws tests; no row before a
+  host chain's token draws one, so it draws from the target's distribution
+  and the lane keeps the token where it is that draw.
 - A prefill runs a layer's queries, attention and output projections in tiles
   of 256 rows, each sequence's rows of a tile through its indexer in pieces
   whose scores of every group fit 64 MiB. Its indexer layers wait for the
