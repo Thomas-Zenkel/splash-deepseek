@@ -132,6 +132,9 @@ private:
 
   const DeepSeek41Weights &weights_;
   const DeepSeek41Dimensions &d_;
+  // Whether the attention and the indexers multiply on the neural accelerator
+  // (ops::LatentAttention::add, ops::LatentIndex::addScores).
+  bool matrix_ = false;
   ops::ManifoldHyperShape mhc_{};
   ops::MoeShape moeShape_{};
   uint32_t prefillChunks_ = 0;
