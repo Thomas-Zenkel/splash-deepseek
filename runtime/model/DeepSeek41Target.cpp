@@ -33,19 +33,22 @@ const metal::MetalBuffer &onlyPageTable(const QwenTargetPrefillSequence &sequenc
 // The most rows of a lane of a decode step, a verify block, and the lanes.
 constexpr uint32_t kVerifyRows = ExecutionLimits::targetVerifyRows;
 constexpr uint32_t kLanes = ExecutionLimits::maximumBatchWidth;
-// The rows of a tile of a prefill chunk's layers' work: whole tiles of the
-// prefill projections (Linear::ggufBaseline), so that a tile's projections
-// read and write inside the chunk's buffers.
-constexpr uint32_t kLayerTile = 256;
+// The rows of a tile of a prefill chunk's layers' work, whose passes run one
+// after another, so that a pass of few rows leaves cores idle: 41K tokens took
+// a 64-core M5 Ultra 44.5 s in tiles of 256 rows and 37.3 s of 1024. A tile's
+// scratch grows with its rows, by 0.6 MiB a row. Whole tiles of the prefill
+// projections (Linear::ggufBaseline), so that a tile's projections read and
+// write inside the chunk's buffers.
+constexpr uint32_t kLayerTile = 1024;
 static_assert(kPrefillRows % kLayerTile == 0, "a prefill chunk is whole tiles");
-// The rows of a prefill's indexer layer between host steps. Metal fails a
+// An indexer layer's, after each of which it waits for the host. Metal fails a
 // wait still unmet 5 s after its queue reached it (MetalBackend.hpp), and an
 // indexer's scores of every group grow with the context: at 60K tokens a
 // layer's attention of a command's 8192 rows took 2.5 s on an M4 Pro, and
-// past 5 s while it was hot. Two tiles take a sixteenth of that, and a
+// past 5 s while it was hot. These rows take a sixteenth of that, and a
 // command's 16 steps a layer keep its buffers within the queue's.
-constexpr uint32_t kIndexerStepRows = 2 * kLayerTile;
-static_assert(kPrefillRows % kIndexerStepRows == 0, "a prefill chunk is whole indexer steps");
+constexpr uint32_t kIndexerTile = 512;
+static_assert(kLayerTile % kIndexerTile == 0, "a layer's scratch holds an indexer layer's tile");
 constexpr uint32_t kLatent = LATENT_ATTENTION_DIM;
 
 template <class T> T *contents(const metal::MetalBuffer &buffer) { return static_cast<T *>(buffer.contents()); }
@@ -470,7 +473,7 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
                            {1, kLatent, pairs, false, ops::LatentRounding::Fp8, true, d_.normEpsilon}, rows);
   if (layer.compressor)
     for (const Rows &sequence : sequences) addSourceGroups(graph, s, index, sequence, normalized, kvLayers);
-  const uint32_t tile = decode ? rows : kLayerTile;
+  const uint32_t tile = decode ? rows : layer.indexer ? kIndexerTile : kLayerTile;
   const float scale = 1.0F / std::sqrt(float(kLatent));
   for (uint32_t begin = 0; begin < rows; begin += tile) {
     const uint32_t n = std::min(tile, rows - begin);
@@ -517,10 +520,8 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
       ops::RowCopy::add(graph, s.groupOutput, {0, rank, 0}, s.joined, {0, joinedWidth, group * rank}, n, rank);
     }
     project(graph, s.joined, layer.outputB, decode ? s.branch : fromRow(s.branch, begin, hidden, 2), n, linear);
-    // A prefill's indexer layer waits for the host after each
-    // kIndexerStepRows of a chunk's rows: the work before a wait is a
-    // sixteenth of a command's.
-    if (!decode && layer.indexer && (begin + n) % kIndexerStepRows == 0) graph.host([] {});
+    // A prefill's indexer layer waits for the host after each whole tile.
+    if (!decode && layer.indexer && n == kIndexerTile) graph.host([] {});
   }
   if (!decode)
     for (const Rows &sequence : sequences) {
