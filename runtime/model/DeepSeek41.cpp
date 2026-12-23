@@ -143,16 +143,12 @@ void requireDeepSeek41Layout(const DeepSeek41Layout &layout) {
 }
 
 DeepSeek41EngramTables deepSeek41EngramTables(const GgufFile &target, const DeepSeek41Layout &layout) {
-  const DeepSeek41Dimensions &d = layout.deepseek;
-  DeepSeek41EngramTables result{.table = {.name = "engram", .rowBytes = d.engramHeadDimension / 32 * 18},
-                                .format = GGUF_FMT_IQ4NL};
-  const GgufTensor &table = target.require("per_layer_token_embd.weight");
-  if (table.type != ggml::kIQ4_NL || table.columns() != d.engramHeadDimension ||
-      table.bytes != table.rows() * result.table.rowBytes)
-    throw WeightStoreError("the Engram's tables are no IQ4_NL rows of the Engram's head width");
-  result.file = table.file;
-  result.table.offset = target.source(table.file).dataOffset() + table.offset;
-  result.table.rows = table.rows();
+  const gguf::StreamedRows rows =
+      gguf::tableRows(target, "per_layer_token_embd.weight", layout.deepseek.engramHeadDimension);
+  DeepSeek41EngramTables result{
+      .table = {.name = "engram", .rows = rows.rows, .rowBytes = rows.rowBytes, .offset = rows.offset},
+      .file = rows.file,
+      .format = rows.format};
   result.table.validate();
   return result;
 }

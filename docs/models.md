@@ -643,8 +643,10 @@ and indexers' projections load as the MoE router does, F32, BF16 or any of
 the linears' quantized formats (not F16) as stored: the published
 quantizations store them as BF16 or, as ggml-org's Q2_K and unsloth's
 UD-Q4_K_XL do, as Q8_0, and orcarouter's abliterated Mix-256G three
-compressor gates as Q5_K. Its Engram tables load as IQ4_NL alone, so
-unsloth's F8_E4M3 Engram part is refused.
+compressor gates as Q5_K. Its Engram tables stream as stored in any format a
+token table takes: IQ4_NL (144 bytes a row of 256 values) or, as in unsloth's
+UD-IQ3_XXS of the 1214 release, Q6_K (210 bytes); unsloth's F8_E4M3 Engram part
+of the 1017 release is refused.
 
 BF16 and F16 are formats of the image like the quantized ones, for the tensors
 a quantized file keeps unquantized: UD-Q8_K_XL keeps the 27B's attention

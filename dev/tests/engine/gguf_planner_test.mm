@@ -1387,6 +1387,48 @@ void checkNvfp4InputScale(const std::filesystem::path &directory) {
   }
 }
 
+// The Engram's tables stream as stored, in whichever of a table's formats the
+// GGUF holds them (IQ4_NL in the published GSQ-RCO files, Q6_K in unsloth's
+// UD-IQ3_XXS): where the rows lie, their bytes and format. A type no table
+// streams in, or rows of another width, are refused by name.
+void checkEngramFormats(const std::filesystem::path &directory) {
+  model::DeepSeek41Layout layout;
+  const uint64_t width = layout.deepseek.engramHeadDimension;
+  constexpr uint64_t rows = 5;
+  const auto path = directory / "engram.gguf";
+  const auto tables = [&](uint32_t type, uint64_t columns) {
+    const model::GgmlTypeTraits &traits = *model::ggmlTypeTraits(type);
+    const test_gguf::Bytes bytes(columns * rows / traits.blockElements * traits.blockBytes);
+    splash::test::writeFile(
+        path, test_gguf::file({}, {{"output_norm.weight", {8}, model::ggml::kF32, test_gguf::Bytes(32)},
+                                   {"per_layer_token_embd.weight", {columns, rows}, type, bytes}}));
+    model::WeightSource source(path);
+    return model::deepSeek41EngramTables(model::GgufFile(source), layout);
+  };
+  const std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> stored{
+      {model::ggml::kIQ4_NL, GGUF_FMT_IQ4NL, 144}, {kQ6_K, GGUF_FMT_Q6K, 210}, {model::ggml::kQ8_0, GGUF_FMT_Q80, 272},
+      {model::ggml::kBF16, GGUF_FMT_BF16, 512}};
+  for (const auto &[type, format, rowBytes] : stored) {
+    const model::DeepSeek41EngramTables read = tables(type, width);
+    model::WeightSource source(path);
+    const model::GgufFile file(source);
+    check(read.format == format && read.table.rowBytes == rowBytes && read.table.rows == rows && !read.file &&
+              read.table.offset == source.dataOffset() + file.require("per_layer_token_embd.weight").offset,
+          "the Engram's tables stream as stored in " + model::ggmlTypeName(type));
+  }
+  const auto refused = [&](uint32_t type, uint64_t columns) {
+    try {
+      (void)tables(type, columns);
+      return false;
+    } catch (const std::exception &error) {
+      return std::string_view(error.what()).find("per_layer_token_embd.weight") != std::string_view::npos;
+    }
+  };
+  check(refused(model::ggml::kF32, width) && refused(model::ggml::kNVFP4, width),
+        "Engram tables of a type no table streams in are refused by name");
+  check(refused(model::ggml::kIQ4_NL, width / 2), "Engram tables of another head width are refused by name");
+}
+
 // DeepSeek-V4.1's GGUF plans each layer's parts of its roles alone: an
 // Engram layer's projection and gate weights, a compressor layer's
 // compressor (with its gate on a layer of groups of 2) and indexer key, an
@@ -1448,6 +1490,7 @@ void checkDeepSeek(const std::filesystem::path &directory) {
   for (const model::gguf::Image &image : deepseek.images)
     check(!copyOf(image, "per_layer_token_embd.weight") && !repackOf(image, "per_layer_token_embd.weight"),
           "planner leaves the Engram's tables out of " + image.name);
+  checkEngramFormats(directory);
   const Plan streamed = planned(deepseekMetadata(g), tensors, {.streamExperts = true});
   check(!streamed.error && streamsExperts(deepseek, streamed) &&
             model::gguf::streamedExperts(std::span(streamed.images).first(g.layers)).size() == g.layers,
